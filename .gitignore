@@ -1,0 +1,26 @@
+# Environment & secrets
+.env
+.env.local
+
+# Local SQLite database & working data exports
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.json
+
+# Python / uv
+backend/.venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Frontend / Vite
+web/node_modules/
+web/dist/
+web/public/data/*.json
+web/public/data/archive/
+
+# OS
+.DS_Store

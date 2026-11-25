@@ -1,0 +1,357 @@
+llm:
+  embedding_model: gemini-embedding-2
+  primary_model: gemini-4-neon
+  fallback_model: gemini-4-hydrogen
+  max_clusters_to_analyze: 25
+  max_blindspots_to_analyze: 5
+  batch_size: 6
+  timeout_seconds: 45
+  embedding_similarity_threshold: 0.78
+
+ranking:
+  active_window_hours: 36
+  weights:
+    breadth: 0.35
+    diversity: 0.20
+    prominence: 0.20
+    recency: 0.15
+    impact: 0.10
+  recency_half_life_hours: 12
+  burst_window_hours: 2
+  burst_min_sources: 3
+  low_value_multiplier: 0.55
+
+perspectives:
+  mainstream_liberal:
+    label_en: "Mainstream Civic"
+    label_bn: "মূলধারা (নাগরিক)"
+    color: "#2563eb"
+  corporate_mainstream:
+    label_en: "Corporate Mainstream"
+    label_bn: "কর্পোরেট মূলধারা"
+    color: "#0d9488"
+  conservative_right:
+    label_en: "Conservative"
+    label_bn: "রক্ষণশীল"
+    color: "#d97706"
+  business_economic:
+    label_en: "Business & Markets"
+    label_bn: "ব্যবসা ও অর্থনীতি"
+    color: "#7c3aed"
+  state_official:
+    label_en: "State Wire"
+    label_bn: "রাষ্ট্রীয় সংস্থা"
+    color: "#475569"
+  independent_critical:
+    label_en: "Independent"
+    label_bn: "স্বাধীন ও অনুসন্ধানী"
+    color: "#dc2626"
+
+sources:
+  # --- Bangla Portals (10) ---
+  - id: prothom_alo
+    name: "Prothom Alo"
+    name_bn: "প্রথম আলো"
+    org_group: prothom_alo
+    language: bn
+    category: bangla_daily
+    perspective: mainstream_liberal
+    weight: 1.3
+    enabled: true
+    rss_urls:
+      - "https://www.prothomalo.com/feed"
+    homepage_url: "https://www.prothomalo.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: samakal
+    name: "Samakal"
+    name_bn: "সমকাল"
+    org_group: samakal
+    language: bn
+    category: bangla_daily
+    perspective: corporate_mainstream
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://samakal.com/feed"
+    homepage_url: "https://samakal.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: kaler_kantho
+    name: "Kaler Kantho"
+    name_bn: "কালের কণ্ঠ"
+    org_group: kaler_kantho
+    language: bn
+    category: bangla_daily
+    perspective: corporate_mainstream
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://www.kalerkantho.com/rss.xml"
+    homepage_url: "https://www.kalerkantho.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: jugantor
+    name: "Jugantor"
+    name_bn: "যুগান্তর"
+    org_group: jugantor
+    language: bn
+    category: bangla_daily
+    perspective: corporate_mainstream
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://www.jugantor.com/feed/rss.xml"
+    homepage_url: "https://www.jugantor.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: ittefaq
+    name: "Daily Ittefaq"
+    name_bn: "দৈনিক ইত্তেফাক"
+    org_group: ittefaq
+    language: bn
+    category: bangla_daily
+    perspective: mainstream_liberal
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://www.ittefaq.com.bd/rss.xml"
+    homepage_url: "https://www.ittefaq.com.bd/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: bonik_barta
+    name: "Bonik Barta"
+    name_bn: "বণিক বার্তা"
+    org_group: bonik_barta
+    language: bn
+    category: business
+    perspective: business_economic
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://bonikbarta.com/feed"
+    homepage_url: "https://bonikbarta.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: naya_diganta
+    name: "Naya Diganta"
+    name_bn: "নয়া দিগন্ত"
+    org_group: naya_diganta
+    language: bn
+    category: bangla_daily
+    perspective: conservative_right
+    weight: 1.0
+    enabled: true
+    rss_urls:
+      - "https://www.dailynayadiganta.com/rss.xml"
+    homepage_url: "https://www.dailynayadiganta.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: dhaka_post
+    name: "Dhaka Post"
+    name_bn: "ঢাকা পোস্ট"
+    org_group: dhaka_post
+    language: bn
+    category: online_portal
+    perspective: corporate_mainstream
+    weight: 1.0
+    enabled: true
+    rss_urls:
+      - "https://www.dhakapost.com/rss.xml"
+    homepage_url: "https://www.dhakapost.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: bangla_tribune
+    name: "Bangla Tribune"
+    name_bn: "বাংলা ট্রিবিউন"
+    org_group: bangla_tribune
+    language: bn
+    category: online_portal
+    perspective: mainstream_liberal
+    weight: 1.0
+    enabled: true
+    rss_urls:
+      - "https://www.banglatribune.com/feed/"
+    homepage_url: "https://www.banglatribune.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: bdnews24_bn
+    name: "bdnews24 (Bangla)"
+    name_bn: "বিডিনিউজ২৪ (বাংলা)"
+    org_group: bdnews24
+    language: bn
+    category: online_portal
+    perspective: mainstream_liberal
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://bangla.bdnews24.com/?widgetName=rssfeed&widgetId=1151&getXmlFeed=true"
+    homepage_url: "https://bangla.bdnews24.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  # --- English Portals (8) ---
+  - id: daily_star
+    name: "The Daily Star"
+    name_bn: "দ্য ডেইলি স্টার"
+    org_group: daily_star
+    language: en
+    category: english_daily
+    perspective: mainstream_liberal
+    weight: 1.3
+    enabled: true
+    rss_urls:
+      - "https://www.thedailystar.net/frontpage/rss.xml"
+    homepage_url: "https://www.thedailystar.net/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: dhaka_tribune
+    name: "Dhaka Tribune"
+    name_bn: "ঢাকা ট্রিবিউন"
+    org_group: dhaka_tribune
+    language: en
+    category: english_daily
+    perspective: mainstream_liberal
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://www.dhakatribune.com/feed/"
+    homepage_url: "https://www.dhakatribune.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: new_age
+    name: "New Age"
+    name_bn: "নিউ এজ"
+    org_group: new_age
+    language: en
+    category: english_daily
+    perspective: independent_critical
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://www.newagebd.net/rss"
+    homepage_url: "https://www.newagebd.net/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: tbs_news
+    name: "The Business Standard"
+    name_bn: "দ্য বিজনেস স্ট্যান্ডার্ড"
+    org_group: tbs_news
+    language: en
+    category: business
+    perspective: business_economic
+    weight: 1.2
+    enabled: true
+    rss_urls:
+      - "https://www.tbsnews.net/top-news/rss.xml"
+    homepage_url: "https://www.tbsnews.net/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: financial_express
+    name: "The Financial Express"
+    name_bn: "দ্য ফিন্যান্সিয়াল এক্সপ্রেস"
+    org_group: financial_express
+    language: en
+    category: business
+    perspective: business_economic
+    weight: 1.0
+    enabled: true
+    rss_urls:
+      - "https://thefinancialexpress.com.bd/feed"
+    homepage_url: "https://thefinancialexpress.com.bd/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: bdnews24_en
+    name: "bdnews24 (English)"
+    name_bn: "বিডিনিউজ২৪ (ইংরেজি)"
+    org_group: bdnews24
+    language: en
+    category: online_portal
+    perspective: mainstream_liberal
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://bdnews24.com/?widgetName=rssfeed&widgetId=1151&getXmlFeed=true"
+    homepage_url: "https://bdnews24.com/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: bss_news
+    name: "BSS"
+    name_bn: "বাসস"
+    org_group: bss_news
+    language: en
+    category: state_wire
+    perspective: state_official
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://www.bssnews.net/feed"
+    homepage_url: "https://www.bssnews.net/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
+
+  - id: netra_news
+    name: "Netra News"
+    name_bn: "নেত্র নিউজ"
+    org_group: netra_news
+    language: en
+    category: independent
+    perspective: independent_critical
+    weight: 1.1
+    enabled: true
+    rss_urls:
+      - "https://netra.news/rss/"
+    homepage_url: "https://netra.news/"
+    homepage_selectors:
+      headline_links: "h1 a, h2 a, h3 a"
+      max_leads: 15
+    fetch_lead_snippet: true
