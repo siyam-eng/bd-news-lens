@@ -71,7 +71,12 @@ def extract_homepage_leads(
         if urlsplit(canon_url).path in {"", "/"} and not urlsplit(canon_url).query:
             continue
 
-        title = normalize_text(tag.get_text(" ", strip=True))
+        raw_title = (
+            tag.get_text(" ", strip=True)
+            or str(tag.get("title") or "")
+            or str(tag.get("aria-label") or "")
+        )
+        title = normalize_text(raw_title)
         if len(title) < 12:
             continue
 

@@ -1,0 +1,81 @@
+name: Update Digest and Deploy Pages
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install backend dependencies
+        run: uv --directory backend sync --frozen
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build static frontend
+        run: npm --prefix web ci && npm --prefix web run build
+
+      - name: Restore SQLite database cache
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: bdnews-sqlite-${{ github.run_id }}
+          restore-keys: |
+            bdnews-sqlite-
+
+      - name: Run news aggregation pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p data
+          uv --directory backend run bdnews run \
+            --config ../config/sources.yaml \
+            --db ../data/news.db \
+            --export ../web/dist/data
+
+      - name: Verify non-empty digest before deploy
+        run: |
+          uv --directory backend run python -c "
+          import json
+          from pathlib import Path
+          from bdnews.models import DigestV1
+          digest = DigestV1.model_validate_json(Path('../web/dist/data/digest.json').read_text(encoding='utf-8'))
+          assert digest.stats.stories_total > 0, 'Aborting deploy: digest contains 0 stories'
+          print(f'Verified {digest.stats.stories_total} stories ({digest.stats.sources_synced}/{digest.stats.sources_total} portals synced, llm_mode={digest.llm_mode})')
+          "
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

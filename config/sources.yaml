@@ -75,11 +75,10 @@ sources:
     perspective: corporate_mainstream
     weight: 1.1
     enabled: true
-    rss_urls:
-      - "https://samakal.com/feed"
+    rss_urls: []
     homepage_url: "https://samakal.com/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, h4 a, a:has(h1, h2, h3, h4)"
       max_leads: 15
     fetch_lead_snippet: true
 
@@ -127,10 +126,10 @@ sources:
     weight: 1.1
     enabled: true
     rss_urls:
-      - "https://www.ittefaq.com.bd/rss.xml"
+      - "https://www.ittefaq.com.bd/feed/"
     homepage_url: "https://www.ittefaq.com.bd/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, a.link_overlay"
       max_leads: 15
     fetch_lead_snippet: true
 
@@ -147,7 +146,7 @@ sources:
       - "https://bonikbarta.com/feed"
     homepage_url: "https://bonikbarta.com/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, h4 a, a:has(h1, h2, h3, h4)"
       max_leads: 15
     fetch_lead_snippet: true
 
@@ -160,11 +159,10 @@ sources:
     perspective: conservative_right
     weight: 1.0
     enabled: true
-    rss_urls:
-      - "https://www.dailynayadiganta.com/rss.xml"
-    homepage_url: "https://www.dailynayadiganta.com/"
+    rss_urls: []
+    homepage_url: "https://dailynayadiganta.com/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, h4 a, a:has(h1, h2, h3, h4)"
       max_leads: 15
     fetch_lead_snippet: true
 
@@ -177,11 +175,10 @@ sources:
     perspective: corporate_mainstream
     weight: 1.0
     enabled: true
-    rss_urls:
-      - "https://www.dhakapost.com/rss.xml"
+    rss_urls: []
     homepage_url: "https://www.dhakapost.com/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, h4 a, a:has(h1, h2, h3, h4)"
       max_leads: 15
     fetch_lead_snippet: true
 
@@ -198,7 +195,7 @@ sources:
       - "https://www.banglatribune.com/feed/"
     homepage_url: "https://www.banglatribune.com/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, a.link_overlay"
       max_leads: 15
     fetch_lead_snippet: true
 
@@ -211,11 +208,10 @@ sources:
     perspective: mainstream_liberal
     weight: 1.1
     enabled: true
-    rss_urls:
-      - "https://bangla.bdnews24.com/?widgetName=rssfeed&widgetId=1151&getXmlFeed=true"
+    rss_urls: []
     homepage_url: "https://bangla.bdnews24.com/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, h4 a, a:has(h1, h2, h3, h4)"
       max_leads: 15
     fetch_lead_snippet: true
 
@@ -263,11 +259,10 @@ sources:
     perspective: independent_critical
     weight: 1.1
     enabled: true
-    rss_urls:
-      - "https://www.newagebd.net/rss"
+    rss_urls: []
     homepage_url: "https://www.newagebd.net/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, h4 a, a:has(h1, h2, h3, h4)"
       max_leads: 15
     fetch_lead_snippet: true
 
@@ -297,11 +292,10 @@ sources:
     perspective: business_economic
     weight: 1.0
     enabled: true
-    rss_urls:
-      - "https://thefinancialexpress.com.bd/feed"
+    rss_urls: []
     homepage_url: "https://thefinancialexpress.com.bd/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, h4 a, a:has(h1, h2, h3, h4)"
       max_leads: 15
     fetch_lead_snippet: true
 
@@ -314,11 +308,10 @@ sources:
     perspective: mainstream_liberal
     weight: 1.1
     enabled: true
-    rss_urls:
-      - "https://bdnews24.com/?widgetName=rssfeed&widgetId=1151&getXmlFeed=true"
+    rss_urls: []
     homepage_url: "https://bdnews24.com/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, h4 a, a:has(h1, h2, h3, h4)"
       max_leads: 15
     fetch_lead_snippet: true
 
@@ -331,11 +324,10 @@ sources:
     perspective: state_official
     weight: 1.1
     enabled: true
-    rss_urls:
-      - "https://www.bssnews.net/feed"
+    rss_urls: []
     homepage_url: "https://www.bssnews.net/"
     homepage_selectors:
-      headline_links: "h1 a, h2 a, h3 a"
+      headline_links: "h1 a, h2 a, h3 a, h4 a, a:has(h1, h2, h3, h4)"
       max_leads: 15
     fetch_lead_snippet: true
 
