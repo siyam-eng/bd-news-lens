@@ -28,8 +28,12 @@ def test_load_repo_sources_yaml() -> None:
     assert cfg.sources_by_id["bdnews24_en"].org_group == "bdnews24"
 
     assert cfg.llm.embedding_model == "gemini-embedding-2"
+    assert cfg.llm.embedding_models == ["gemini-embedding-2", "gemini-embedding-001"]
     assert cfg.llm.primary_model == "gemini-4-neon"
     assert cfg.llm.fallback_model == "gemini-4-hydrogen"
+    assert len(cfg.llm.analysis_models) == 10
+    assert "gemma-4-31b-it" in cfg.llm.analysis_models
+    assert "gemma-4-26b-a4b-it" in cfg.llm.analysis_models
     assert cfg.llm.no_llm is False
     assert cfg.llm.api_key is None
 
@@ -89,6 +93,20 @@ def test_env_overrides_and_api_key_secret_isolation() -> None:
     assert cfg.llm.no_llm is True
     assert cfg.llm.primary_model == "gemini-4-carbon"
     assert cfg.llm.fallback_model == "gemini-3.8-flash"
+    assert cfg.llm.analysis_models[:2] == ["gemini-4-carbon", "gemini-3.8-flash"]
+
+    cfg_list = load_config(
+        SOURCES_YAML,
+        env={
+            "BDNEWS_EMBEDDING_MODELS": "gemini-embedding-001",
+            "BDNEWS_ANALYSIS_MODELS": "gemma-4-31b-it, gemini-3.6-flash",
+        },
+    )
+    assert cfg_list.llm.embedding_models == ["gemini-embedding-001"]
+    assert cfg_list.llm.embedding_model == "gemini-embedding-001"
+    assert cfg_list.llm.analysis_models == ["gemma-4-31b-it", "gemini-3.6-flash"]
+    assert cfg_list.llm.primary_model == "gemma-4-31b-it"
+    assert cfg_list.llm.fallback_model == "gemini-3.6-flash"
 
     dumped_dict = cfg.model_dump()
     assert "api_key" not in dumped_dict["llm"]

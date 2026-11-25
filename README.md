@@ -8,9 +8,9 @@ Runs identically in **Local Interactive Mode** (`127.0.0.1:8000` with live Refre
 
 - **18 Starter Bangladeshi Portal Feeds** (10 Bangla, 8 English) configurable in `config/sources.yaml`.
 - **3-Tier Resilient Ingestion:** Conditional RSS/Atom (`ETag`/`If-Modified-Since`), declarative homepage lead extraction (`homepage_rank`), and capped on-demand lead snippet fetching (`trafilatura`), strictly isolated per portal.
-- **Cross-Lingual Clustering:** Gemini `gemini-embedding-2` semantic clustering with an automatic offline TF-IDF + curated Bangladeshi bilingual entity glossary fallback (`--no-llm`).
+- **Cross-Lingual Clustering:** Multi-model semantic embedding cascade (`gemini-embedding-2` → `gemini-embedding-001`) with an automatic offline TF-IDF + curated Bangladeshi bilingual entity glossary fallback (`--no-llm`).
 - **Explainable 0–100 Importance Score:** Combines Outlet Breadth (`35%`), Perspective & Bilingual Spread (`20%`), Front-Page Prominence (`20%`), Recency & Burst Velocity (`15%`), and Impact (`10%`), plus deterministic Blindspot detection.
-- **Quota-Lean Gemini Analysis:** SQLite cluster-hash caching skips unchanged stories across runs, batches structured JSON synthesis, and degrades cleanly through `gemini-4-neon` → `gemini-4-hydrogen` → `--no-llm`.
+- **Quota-Lean Multi-Model Cascade:** SQLite cluster-hash caching skips unchanged stories across runs, `model_cooldowns` skip rate-limited models without wasting calls, and batches advance automatically through `gemini-4-neon` → `gemini-4-hydrogen` → `gemini-3.8-flash` / `3.7` / `3.6` / `3.5` → `gemma-4-31b-it` / `26b-a4b-it` → `gemini-3.5-flash-lite` / `3.1-flash-lite` → `--no-llm`.
 - **Bilingual Editorial Dashboard:** Svelte 5 + Vite UI with instant `EN | বাংলা` toggle, light/dark color-scheme support, perspective coverage bars, native source headlines drawer, and portal sync diagnostics modal.
 
 ## Quick Start (Local Mode)
@@ -57,7 +57,7 @@ uv --directory backend run bdnews serve --config ../config/sources.yaml --db ../
 Edit `config/sources.yaml` directly to:
 - Add, disable (`enabled: false`), or re-weight (`weight`) portals.
 - Customize perspective buckets (`perspectives`) or re-tag outlets.
-- Override models (`llm.primary_model`, `llm.fallback_model`) or ranking weights (`ranking.weights`, must sum to `1.0`).
+- Override model cascades (`llm.embedding_models`, `llm.analysis_models`) or ranking weights (`ranking.weights`, must sum to `1.0`).
 
 ## Running Offline Test Suites
 

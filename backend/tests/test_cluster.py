@@ -184,3 +184,52 @@ def test_offline_no_llm_clusters_same_and_cross_lingual_glossary(tmp_path: Path)
     assert len(clusters) == 2
     sizes = sorted(len(c.articles) for c in clusters)
     assert sizes == [1, 3]
+
+
+def test_embedding_cascade_falls_back_to_embedding_001_and_sets_cooldown(tmp_path: Path) -> None:
+    now = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    cfg = _make_cfg(api_key="test-key").model_copy(
+        update={
+            "llm": _make_cfg(api_key="test-key").llm.model_copy(
+                update={"embedding_models": ["gemini-embedding-2", "gemini-embedding-001"]}
+            )
+        }
+    )
+
+    a1 = _art("a1", "prothom_alo", "bn", "নীতি সুদহার বৃদ্ধি", now)
+    a2 = _art("a2", "daily_star", "en", "Policy rate hike", now)
+
+    class _QuotaError(Exception):
+        code = 429
+
+    class _CascadeEmbedModels:
+        def __init__(self) -> None:
+            self.models_called: list[str] = []
+
+        def embed_content(
+            self, *, model: str, contents: list[types.Content], config: object
+        ) -> object:
+            self.models_called.append(model)
+            if model == "gemini-embedding-2":
+                raise _QuotaError("429 RESOURCE_EXHAUSTED quota exceeded")
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[1.0, 0.0, 0.0]) for _ in contents]
+            )
+
+    fake_models = _CascadeEmbedModels()
+    with NewsStore(tmp_path / "news.db") as store:
+        store.upsert_articles([a1, a2])
+        clusters, used_model = cluster_articles(
+            [a1, a2],
+            store,
+            cfg,
+            client=SimpleNamespace(models=fake_models),
+            now_utc=now,
+            inter_batch_delay_s=0.0,
+        )
+
+        assert used_model == "gemini-embedding-001"
+        assert fake_models.models_called == ["gemini-embedding-2", "gemini-embedding-001"]
+        assert len(clusters) == 1
+        assert store.is_model_in_cooldown("gemini-embedding-2", now_utc=now) is True
+        assert store.is_model_in_cooldown("gemini-embedding-001", now_utc=now) is False

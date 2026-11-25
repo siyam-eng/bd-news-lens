@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import timedelta
+import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import numpy as np
@@ -13,7 +14,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 
 from bdnews.config import AppConfig
 from bdnews.models import Cluster, NormalizedArticle
-from bdnews.pipeline.genai_client import create_genai_client
+from bdnews.pipeline.genai_client import classify_error_cooldown, create_genai_client
 from bdnews.pipeline.glossary import extract_canonical_tokens
 from bdnews.storage import NewsStore
 
@@ -165,18 +166,22 @@ def _fetch_and_cache_embeddings(
     store: NewsStore,
     model: str,
     client: Any,
+    inter_batch_delay_s: float = 0.5,
 ) -> dict[str, np.ndarray]:
     article_ids = [a.id for a in articles]
     missing_ids = store.get_missing_embedding_ids(article_ids, model)
     by_id = {a.id: a for a in articles}
 
-    for start in range(0, len(missing_ids), _EMBED_BATCH_SIZE):
+    starts = list(range(0, len(missing_ids), _EMBED_BATCH_SIZE))
+    for idx, start in enumerate(starts):
+        if idx > 0 and inter_batch_delay_s > 0:
+            time.sleep(inter_batch_delay_s)
         batch_ids = missing_ids[start : start + _EMBED_BATCH_SIZE]
         contents = [
             types.Content(
                 parts=[
                     types.Part.from_text(
-                        text=f"{by_id[aid].title}\n{by_id[aid].snippet[:240]}".strip()
+                        text=f"{by_id[aid].title}\n{by_id[aid].snippet[:120]}".strip()
                     )
                 ]
             )
@@ -269,6 +274,8 @@ def cluster_articles(
     config: AppConfig,
     client: Any | None = None,
     no_llm: bool = False,
+    now_utc: datetime | None = None,
+    inter_batch_delay_s: float = 0.5,
 ) -> tuple[list[Cluster], str | None]:
     """Cluster articles across portals & languages, returning (clusters, embedding_model_used)."""
     if not articles:
@@ -281,19 +288,35 @@ def cluster_articles(
     )
 
     if use_llm:
-        embed_model = config.llm.embedding_model
         active_client = client or create_genai_client(config)
-        try:
-            vectors = _fetch_and_cache_embeddings(articles, store, embed_model, active_client)
-            if len(vectors) == len(articles):
-                groups = _cluster_with_embeddings(
+        check_now = now_utc or datetime.now(UTC)
+
+        for embed_model in config.llm.embedding_models:
+            if store.is_model_in_cooldown(embed_model, now_utc=check_now):
+                continue
+            try:
+                vectors = _fetch_and_cache_embeddings(
                     articles,
-                    vectors,
-                    threshold=config.llm.embedding_similarity_threshold,
+                    store,
+                    embed_model,
+                    active_client,
+                    inter_batch_delay_s=inter_batch_delay_s,
                 )
-                return (_finalize_clusters(groups), embed_model)
-        except Exception:
-            # Fall back transparently to deterministic offline clustering.
-            pass
+                if len(vectors) == len(articles):
+                    groups = _cluster_with_embeddings(
+                        articles,
+                        vectors,
+                        threshold=config.llm.embedding_similarity_threshold,
+                    )
+                    return (_finalize_clusters(groups), embed_model)
+            except Exception as exc:
+                delta, reason = classify_error_cooldown(exc)
+                store.set_model_cooldown(
+                    embed_model,
+                    check_now + delta,
+                    reason,
+                    now_utc=check_now,
+                )
+                continue
 
     return (_finalize_clusters(_cluster_offline(articles)), None)

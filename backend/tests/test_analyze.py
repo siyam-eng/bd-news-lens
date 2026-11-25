@@ -229,3 +229,141 @@ def test_create_genai_client_bounds_timeout_and_disables_hidden_retries() -> Non
     assert http_opts.timeout == cfg.llm.timeout_seconds * 1000
     assert http_opts.retry_options is not None
     assert http_opts.retry_options.attempts == 1
+
+
+def test_multi_model_cascade_partial_completion_and_cross_model_cache(tmp_path: Path) -> None:
+    now = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    cfg = AppConfig(
+        llm=LLMConfig(
+            api_key="test-key",
+            analysis_models=[
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-3.6-flash",
+                "gemma-4-26b-a4b-it",
+            ],
+            batch_size=1,
+        ),
+        perspectives=_cfg().perspectives,
+        sources=_cfg().sources,
+    )
+    ranked = [_ranked(0), _ranked(1)]
+
+    class _UnavailableError(Exception):
+        code = 503
+
+    class _PartialModels:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, list[str]]] = []
+
+        def generate_content(self, *, model: str, contents: str, config: object) -> object:
+            cids = [
+                line.split()[2]
+                for line in contents.splitlines()
+                if line.startswith("=== CLUSTER ")
+            ]
+            self.calls.append((model, cids))
+            if model == "gemini-4-neon":
+                raise _QuotaError("429 RESOURCE_EXHAUSTED limit: 0")
+            if model == "gemini-4-hydrogen":
+                # Succeeds on first cluster, then hits 503 on second batch
+                if cids == ["c_0"]:
+                    return _FakeModels().generate_content(
+                        model=model, contents=contents, config=config
+                    )
+                raise _UnavailableError("503 UNAVAILABLE")
+            if model == "gemini-3.6-flash":
+                return _FakeModels().generate_content(
+                    model=model, contents=contents, config=config
+                )
+            raise AssertionError(f"Unexpected call to {model}")
+
+    partial_models = _PartialModels()
+    with NewsStore(tmp_path / "cascade.db") as store:
+        res1 = analyze_clusters(
+            ranked,
+            store,
+            cfg,
+            client=SimpleNamespace(models=partial_models),
+            retry_delays=(0.0,),
+            inter_batch_delay_s=0.0,
+            now_utc=now,
+        )
+        assert res1.llm_mode == "fallback_model"
+        assert res1.analysis_model_used == "gemini-4-hydrogen, gemini-3.6-flash"
+        assert res1.stories_analyzed == 2
+        assert res1.api_calls_made == 2
+        assert store.is_model_in_cooldown("gemini-4-neon", now_utc=now) is True
+        assert store.is_model_in_cooldown("gemini-4-hydrogen", now_utc=now) is True
+        assert store.is_model_in_cooldown("gemini-3.6-flash", now_utc=now) is False
+
+        # Re-run reuses cross-model cache across hydrogen + 3.6-flash with 0 API calls
+        res2 = analyze_clusters(
+            ranked,
+            store,
+            cfg,
+            client=SimpleNamespace(models=partial_models),
+            retry_delays=(0.0,),
+            inter_batch_delay_s=0.0,
+            now_utc=now,
+        )
+        assert res2.cache_hits == 2
+        assert res2.api_calls_made == 0
+        assert res2.stories_analyzed == 2
+        assert res2.analysis_model_used == "gemini-4-hydrogen, gemini-3.6-flash"
+
+
+def test_gemma_plain_text_json_fence_fallback(tmp_path: Path) -> None:
+    cfg = AppConfig(
+        llm=LLMConfig(
+            api_key="test-key",
+            analysis_models=["gemma-4-31b-it"],
+            batch_size=6,
+        ),
+        perspectives=_cfg().perspectives,
+        sources=_cfg().sources,
+    )
+    ranked = [_ranked(0)]
+
+    class _StructuredUnsupported(Exception):
+        code = 400
+
+    class _GemmaModels:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def generate_content(self, *, model: str, contents: str, config: object) -> object:
+            self.attempts += 1
+            if getattr(config, "response_mime_type", None) == "application/json":
+                raise _StructuredUnsupported(
+                    "400 INVALID_ARGUMENT: Developer instruction is not enabled"
+                )
+            item = ClusterAnalysisItem(
+                cluster_id="c_0",
+                headline_en="Gemma English headline",
+                headline_bn="জেমা বাংলা শিরোনাম",
+                summary_en="Summary one. Summary two.",
+                summary_bn="বাক্য এক। বাক্য দুই।",
+                topic="Economy",
+                significance=4,
+                is_low_value=False,
+                framing_en=["Prothom Alo vs TBS framing."],
+                framing_bn=["প্রথম আলো বনাম টিবিএস।"],
+            )
+            fenced = f"```json\n{BatchAnalysisResponse(items=[item]).model_dump_json()}\n```"
+            return SimpleNamespace(parsed=None, text=fenced)
+
+    gemma_models = _GemmaModels()
+    with NewsStore(tmp_path / "gemma.db") as store:
+        res = analyze_clusters(
+            ranked,
+            store,
+            cfg,
+            client=SimpleNamespace(models=gemma_models),
+            retry_delays=(0.0,),
+            inter_batch_delay_s=0.0,
+        )
+        assert gemma_models.attempts == 2
+        assert res.llm_mode == "full"
+        assert res.analysis_model_used == "gemma-4-31b-it"
+        assert res.analyses_by_cluster["c_0"].headline_bn == "জেমা বাংলা শিরোনাম"

@@ -248,6 +248,7 @@ async def run_pipeline_async(
             config,
             genai_client,
             effective_no_llm,
+            timestamp,
         )
 
         _emit("ranking", f"Scoring {len(clusters)} story clusters")
@@ -267,6 +268,8 @@ async def run_pipeline_async(
             genai_client,
             effective_no_llm,
             retry_delays,
+            1.0,
+            timestamp,
         )
 
         llm_metrics = {

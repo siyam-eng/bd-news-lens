@@ -32,11 +32,12 @@ CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at DESC)
 CREATE INDEX IF NOT EXISTS idx_articles_source ON articles(source_id, published_at DESC);
 
 CREATE TABLE IF NOT EXISTS embeddings (
-    article_id      TEXT PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+    article_id      TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
     model           TEXT NOT NULL,
     dims            INTEGER NOT NULL,
     vector          BLOB NOT NULL,
-    created_at      TEXT NOT NULL
+    created_at      TEXT NOT NULL,
+    PRIMARY KEY (article_id, model)
 );
 
 CREATE TABLE IF NOT EXISTS cluster_analyses (
@@ -45,6 +46,14 @@ CREATE TABLE IF NOT EXISTS cluster_analyses (
     cluster_hash    TEXT NOT NULL,
     payload_json    TEXT NOT NULL,
     created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cluster_analyses_hash ON cluster_analyses(cluster_hash);
+
+CREATE TABLE IF NOT EXISTS model_cooldowns (
+    model           TEXT PRIMARY KEY,
+    cooldown_until  TEXT NOT NULL,
+    reason          TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS source_runs (
@@ -90,7 +99,34 @@ class NewsStore:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_embeddings_pk()
             self._conn.commit()
+
+    def _migrate_embeddings_pk(self) -> None:
+        info = self._conn.execute("PRAGMA table_info(embeddings)").fetchall()
+        pk_cols = [row["name"] for row in sorted(info, key=lambda r: r["pk"]) if row["pk"] > 0]
+        if pk_cols != ["article_id"]:
+            return
+        self._conn.execute(
+            """
+            CREATE TABLE embeddings_v2 (
+                article_id  TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                model       TEXT NOT NULL,
+                dims        INTEGER NOT NULL,
+                vector      BLOB NOT NULL,
+                created_at  TEXT NOT NULL,
+                PRIMARY KEY (article_id, model)
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            INSERT INTO embeddings_v2 (article_id, model, dims, vector, created_at)
+            SELECT article_id, model, dims, vector, created_at FROM embeddings
+            """
+        )
+        self._conn.execute("DROP TABLE embeddings")
+        self._conn.execute("ALTER TABLE embeddings_v2 RENAME TO embeddings")
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
@@ -333,6 +369,92 @@ class NewsStore:
             )
             self._conn.commit()
 
+    def get_best_cluster_analysis(
+        self,
+        cluster_hash: str,
+        preferred_models: Sequence[str],
+    ) -> tuple[str, ClusterAnalysisItem] | None:
+        """Return (model, item) for cluster_hash honoring preferred model priority order."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT model, payload_json, created_at FROM cluster_analyses
+                WHERE cluster_hash = ?
+                ORDER BY created_at DESC
+                """,
+                (cluster_hash,),
+            ).fetchall()
+        if not rows:
+            return None
+
+        by_model = {row["model"]: row["payload_json"] for row in rows}
+        for model in preferred_models:
+            if model in by_model:
+                return (model, ClusterAnalysisItem.model_validate_json(by_model[model]))
+        first = rows[0]
+        return (first["model"], ClusterAnalysisItem.model_validate_json(first["payload_json"]))
+
+    def set_model_cooldown(
+        self,
+        model: str,
+        cooldown_until: datetime,
+        reason: str,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Record a persistent cooldown deadline for a rate-limited or unavailable model."""
+        updated = _to_iso_utc(now_utc or datetime.now(UTC))
+        until = _to_iso_utc(cooldown_until)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO model_cooldowns (model, cooldown_until, reason, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (model, until, reason, updated),
+            )
+            self._conn.commit()
+
+    def is_model_in_cooldown(self, model: str, now_utc: datetime | None = None) -> bool:
+        """Return True if model currently has an active cooldown past now_utc."""
+        now_iso = _to_iso_utc(now_utc or datetime.now(UTC))
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT cooldown_until FROM model_cooldowns WHERE model = ?",
+                (model,),
+            ).fetchone()
+        if row is None:
+            return False
+        return str(row["cooldown_until"]) > now_iso
+
+    def get_active_cooldowns(
+        self, now_utc: datetime | None = None
+    ) -> dict[str, tuple[datetime, str]]:
+        """Return active model cooldowns mapping model -> (cooldown_until, reason)."""
+        now_iso = _to_iso_utc(now_utc or datetime.now(UTC))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT model, cooldown_until, reason FROM model_cooldowns
+                WHERE cooldown_until > ?
+                """,
+                (now_iso,),
+            ).fetchall()
+        return {
+            row["model"]: (_from_iso_utc(row["cooldown_until"]), row["reason"])
+            for row in rows
+        }
+
+    def clear_expired_cooldowns(self, now_utc: datetime | None = None) -> int:
+        """Delete expired cooldown records and return count removed."""
+        now_iso = _to_iso_utc(now_utc or datetime.now(UTC))
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM model_cooldowns WHERE cooldown_until <= ?",
+                (now_iso,),
+            )
+            self._conn.commit()
+        return cur.rowcount
+
     def get_last_http_validators(self, source_id: str) -> tuple[str | None, str | None]:
         """Return latest stored (etag, last_modified) for conditional HTTP requests."""
         with self._lock:
@@ -388,6 +510,7 @@ class NewsStore:
         article_cutoff = _to_iso_utc(aware_now - timedelta(days=article_days))
         analysis_cutoff = _to_iso_utc(aware_now - timedelta(days=analysis_days))
 
+        now_iso = _to_iso_utc(aware_now)
         with self._lock:
             cur_articles = self._conn.execute(
                 "DELETE FROM articles WHERE published_at < ?",
@@ -409,10 +532,15 @@ class NewsStore:
                 """,
                 (keep_runs,),
             )
+            cur_cooldowns = self._conn.execute(
+                "DELETE FROM model_cooldowns WHERE cooldown_until <= ?",
+                (now_iso,),
+            )
             self._conn.commit()
 
         return {
             "articles_deleted": cur_articles.rowcount,
             "analyses_deleted": cur_analyses.rowcount,
             "source_runs_deleted": cur_runs.rowcount,
+            "cooldowns_deleted": cur_cooldowns.rowcount,
         }

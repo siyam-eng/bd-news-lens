@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -157,3 +158,82 @@ def test_pruning_cascades_embeddings_and_retains_http_validators(tmp_path: Path)
             '"etag-2"',
             "Wed, 25 Nov 2026 08:00:00 GMT",
         )
+
+
+def test_composite_embedding_pk_migration_and_cooldowns(tmp_path: Path) -> None:
+    now = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+    db_path = tmp_path / "legacy.db"
+
+    # Simulate pre-upgrade DB with single-column PRIMARY KEY on embeddings(article_id)
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE articles (
+            id TEXT PRIMARY KEY, source_id TEXT NOT NULL, org_group TEXT NOT NULL,
+            language TEXT NOT NULL, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+            snippet TEXT NOT NULL DEFAULT '', section TEXT, homepage_rank INTEGER,
+            published_at TEXT NOT NULL, fetched_at TEXT NOT NULL, last_seen_at TEXT NOT NULL
+        );
+        CREATE TABLE embeddings (
+            article_id TEXT PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+            model TEXT NOT NULL, dims INTEGER NOT NULL,
+            vector BLOB NOT NULL, created_at TEXT NOT NULL
+        );
+        """
+    )
+    v_old = np.array([1.0, 0.0], dtype="<f4")
+    conn.execute(
+        "INSERT INTO articles VALUES ('a1','s','s','en','https://x/1','T','','',NULL,"
+        "'2026-11-25T09:00:00Z','2026-11-25T09:00:00Z','2026-11-25T09:00:00Z')"
+    )
+    conn.execute(
+        "INSERT INTO embeddings VALUES ('a1','gemini-embedding-2',2,?,'2026-11-25T09:00:00Z')",
+        (v_old.tobytes(),),
+    )
+    conn.commit()
+    conn.close()
+
+    with NewsStore(db_path) as store:
+        # Both embedding models coexist for the same article_id after migration
+        v_alt = np.array([0.0, 1.0], dtype="<f4")
+        store.save_embeddings({"a1": v_alt}, "gemini-embedding-001", now_utc=now)
+        assert np.allclose(
+            store.load_embeddings(["a1"], "gemini-embedding-2")["a1"], v_old
+        )
+        assert np.allclose(
+            store.load_embeddings(["a1"], "gemini-embedding-001")["a1"], v_alt
+        )
+
+        # Cooldown tracking & expiry
+        store.set_model_cooldown("gemini-4-neon", now + timedelta(hours=1), "limit_0", now_utc=now)
+        store.set_model_cooldown(
+            "gemini-4-hydrogen", now - timedelta(seconds=5), "expired", now_utc=now
+        )
+        assert store.is_model_in_cooldown("gemini-4-neon", now_utc=now) is True
+        assert store.is_model_in_cooldown("gemini-4-hydrogen", now_utc=now) is False
+        assert list(store.get_active_cooldowns(now_utc=now).keys()) == ["gemini-4-neon"]
+        assert store.clear_expired_cooldowns(now_utc=now) == 1
+
+        # Cross-model cluster analysis preference lookup
+        item_lite = ClusterAnalysisItem(
+            cluster_id="c1",
+            headline_en="Lite headline",
+            headline_bn="লাইট শিরোনাম",
+            summary_en="Summary one. Summary two.",
+            summary_bn="বাক্য এক। বাক্য দুই।",
+            topic="Economy",
+            significance=3,
+            is_low_value=False,
+            framing_en=["Outlet A framed..."],
+            framing_bn=["মাধ্যম ক..."],
+        )
+        item_pro = item_lite.model_copy(update={"headline_en": "Pro headline"})
+        store.save_cluster_analysis("gemma-4-26b-a4b-it", "chash", item_lite, now_utc=now)
+        store.save_cluster_analysis("gemini-3.6-flash", "chash", item_pro, now_utc=now)
+
+        best = store.get_best_cluster_analysis(
+            "chash", ["gemini-4-neon", "gemini-3.6-flash", "gemma-4-26b-a4b-it"]
+        )
+        assert best is not None
+        assert best[0] == "gemini-3.6-flash"
+        assert best[1].headline_en == "Pro headline"

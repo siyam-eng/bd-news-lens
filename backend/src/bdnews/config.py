@@ -26,9 +26,44 @@ _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
 
 
-class LLMConfig(BaseModel):
-    """Gemini model selection, batching, and quota degradation settings."""
+DEFAULT_EMBEDDING_MODELS: list[str] = [
+    "gemini-embedding-2",
+    "gemini-embedding-001",
+]
+DEFAULT_ANALYSIS_MODELS: list[str] = [
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
 
+
+def _dedupe_nonempty(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+class LLMConfig(BaseModel):
+    """Gemini/Gemma multi-model cascade, batching, and quota degradation settings."""
+
+    embedding_models: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_EMBEDDING_MODELS), min_length=1
+    )
+    analysis_models: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_ANALYSIS_MODELS), min_length=1
+    )
     embedding_model: str = "gemini-embedding-2"
     primary_model: str = "gemini-4-neon"
     fallback_model: str = "gemini-4-hydrogen"
@@ -39,6 +74,49 @@ class LLMConfig(BaseModel):
     embedding_similarity_threshold: float = Field(default=0.78, gt=0.0, le=1.0)
     api_key: str | None = Field(default=None, exclude=True, repr=False)
     no_llm: bool = False
+
+    @model_validator(mode="after")
+    def sync_legacy_and_cascade_fields(self) -> LLMConfig:
+        fields = self.model_fields_set
+
+        if "embedding_models" in fields:
+            emb = _dedupe_nonempty(self.embedding_models)
+            if "embedding_model" in fields and self.embedding_model.strip():
+                emb = _dedupe_nonempty([self.embedding_model, *emb])
+            self.embedding_models = emb or list(DEFAULT_EMBEDDING_MODELS)
+        elif "embedding_model" in fields and self.embedding_model.strip():
+            self.embedding_models = [self.embedding_model.strip()]
+        else:
+            self.embedding_models = list(DEFAULT_EMBEDDING_MODELS)
+        self.embedding_model = self.embedding_models[0]
+
+        if "analysis_models" in fields:
+            ana = _dedupe_nonempty(self.analysis_models)
+            prefix: list[str] = []
+            if "primary_model" in fields and self.primary_model.strip():
+                prefix.append(self.primary_model.strip())
+            if "fallback_model" in fields and self.fallback_model.strip():
+                prefix.append(self.fallback_model.strip())
+            self.analysis_models = _dedupe_nonempty([*prefix, *ana]) or list(
+                DEFAULT_ANALYSIS_MODELS
+            )
+        elif "primary_model" in fields or "fallback_model" in fields:
+            explicit: list[str] = []
+            if "primary_model" in fields and self.primary_model.strip():
+                explicit.append(self.primary_model.strip())
+            elif "fallback_model" in fields:
+                explicit.append("gemini-4-neon")
+            if "fallback_model" in fields and self.fallback_model.strip():
+                explicit.append(self.fallback_model.strip())
+            self.analysis_models = _dedupe_nonempty(explicit) or list(DEFAULT_ANALYSIS_MODELS)
+        else:
+            self.analysis_models = list(DEFAULT_ANALYSIS_MODELS)
+
+        self.primary_model = self.analysis_models[0]
+        self.fallback_model = (
+            self.analysis_models[1] if len(self.analysis_models) > 1 else self.analysis_models[0]
+        )
+        return self
 
 
 class RankingWeights(BaseModel):
@@ -187,6 +265,18 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> AppConfig:
         llm_data["no_llm"] = True
     elif no_llm_raw in _FALSE_VALUES:
         llm_data["no_llm"] = False
+
+    embed_list_override = environ.get("BDNEWS_EMBEDDING_MODELS", "").strip()
+    if embed_list_override:
+        llm_data["embedding_models"] = [
+            m.strip() for m in embed_list_override.split(",") if m.strip()
+        ]
+
+    analysis_list_override = environ.get("BDNEWS_ANALYSIS_MODELS", "").strip()
+    if analysis_list_override:
+        llm_data["analysis_models"] = [
+            m.strip() for m in analysis_list_override.split(",") if m.strip()
+        ]
 
     primary_override = environ.get("BDNEWS_PRIMARY_MODEL", "").strip()
     if primary_override:

@@ -1,7 +1,18 @@
 llm:
-  embedding_model: gemini-embedding-2
-  primary_model: gemini-4-neon
-  fallback_model: gemini-4-hydrogen
+  embedding_models:
+    - gemini-embedding-2
+    - gemini-embedding-001
+  analysis_models:
+    - gemini-4-neon
+    - gemini-4-hydrogen
+    - gemini-3.8-flash
+    - gemini-3.7-flash
+    - gemini-3.6-flash
+    - gemini-3.5-flash
+    - gemma-4-31b-it
+    - gemma-4-26b-a4b-it
+    - gemini-3.5-flash-lite
+    - gemini-3.1-flash-lite
   max_clusters_to_analyze: 25
   max_blindspots_to_analyze: 5
   batch_size: 6
