@@ -1,0 +1,188 @@
+"""Local FastAPI server serving static bundle + /api/status + single-flight /api/refresh."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import json
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Any
+from zoneinfo import ZoneInfo
+
+from fastapi import Body, FastAPI, HTTPException, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from bdnews.config import load_config
+from bdnews.models import PipelineStage
+from bdnews.pipeline.runner import run_pipeline_async
+
+DHAKA_TZ = ZoneInfo("Asia/Dhaka")
+
+
+class RefreshRequest(BaseModel):
+    """Optional parameters passed to POST /api/refresh."""
+
+    no_llm: bool = False
+
+
+class StatusResponse(BaseModel):
+    """Response model for GET /api/status used by frontend dual-mode detection."""
+
+    mode: str = "local"
+    refreshing: bool
+    stage: PipelineStage
+    stage_detail: str | None = None
+    last_run_at: str | None = None
+    last_error: str | None = None
+    llm_enabled: bool
+
+
+@dataclass
+class _ServerState:
+    refreshing: bool = False
+    stage: PipelineStage = "idle"
+    stage_detail: str | None = None
+    last_run_at: str | None = None
+    last_error: str | None = None
+
+
+def _read_existing_last_run(export_dir: Path) -> str | None:
+    digest_path = export_dir / "digest.json"
+    if not digest_path.is_file():
+        return None
+    try:
+        data = json.loads(digest_path.read_text(encoding="utf-8"))
+        raw = data.get("generated_at")
+        if raw:
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            return dt.astimezone(DHAKA_TZ).isoformat()
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def create_app(
+    config_path: Path,
+    db_path: Path,
+    export_dir: Path,
+    static_dir: Path,
+    auto_refresh_minutes: int | None = None,
+    run_fn: Callable[..., Any] | None = None,
+) -> FastAPI:
+    """Create the local FastAPI application for BD News Lens."""
+    export_dir.mkdir(parents=True, exist_ok=True)
+    static_dir.mkdir(parents=True, exist_ok=True)
+
+    lock = asyncio.Lock()
+    state = _ServerState(last_run_at=_read_existing_last_run(export_dir))
+    active_runner = run_fn or run_pipeline_async
+    background_tasks: set[asyncio.Task[Any]] = set()
+
+    def _on_stage(stage: PipelineStage, detail: str | None) -> None:
+        state.stage = stage
+        state.stage_detail = detail
+
+    async def _execute_refresh(no_llm: bool) -> None:
+        async with lock:
+            state.refreshing = True
+            state.stage = "ingesting"
+            state.stage_detail = "Starting refresh"
+            state.last_error = None
+            try:
+                if inspect.iscoroutinefunction(active_runner):
+                    await active_runner(
+                        config_path=config_path,
+                        db_path=db_path,
+                        export_dir=export_dir,
+                        no_llm=no_llm,
+                        stage_callback=_on_stage,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        active_runner,
+                        config_path=config_path,
+                        db_path=db_path,
+                        export_dir=export_dir,
+                        no_llm=no_llm,
+                        stage_callback=_on_stage,
+                    )
+                state.last_run_at = datetime.now(DHAKA_TZ).isoformat(timespec="seconds")
+            except Exception as exc:
+                state.last_error = str(exc)
+            finally:
+                state.refreshing = False
+                state.stage = "idle"
+                state.stage_detail = None
+
+    def _spawn_refresh(no_llm: bool) -> asyncio.Task[Any]:
+        task = asyncio.create_task(_execute_refresh(no_llm))
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+        return task
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):  # type: ignore[no-untyped-def]
+        scheduler_task: asyncio.Task[Any] | None = None
+        if auto_refresh_minutes and auto_refresh_minutes > 0:
+
+            async def _auto_loop() -> None:
+                while True:
+                    await asyncio.sleep(auto_refresh_minutes * 60)
+                    if not lock.locked() and not state.refreshing:
+                        _spawn_refresh(no_llm=False)
+
+            scheduler_task = asyncio.create_task(_auto_loop())
+        try:
+            yield
+        finally:
+            if scheduler_task is not None:
+                scheduler_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await scheduler_task
+            for task in list(background_tasks):
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    app = FastAPI(title="BD News Lens Local Server", lifespan=lifespan)
+
+    @app.get("/api/status", response_model=StatusResponse)
+    async def get_status() -> StatusResponse:
+        cfg = load_config(config_path)
+        llm_enabled = bool(cfg.llm.api_key) and not cfg.llm.no_llm
+        return StatusResponse(
+            mode="local",
+            refreshing=state.refreshing,
+            stage=state.stage,
+            stage_detail=state.stage_detail,
+            last_run_at=state.last_run_at,
+            last_error=state.last_error,
+            llm_enabled=llm_enabled,
+        )
+
+    @app.post("/api/refresh", status_code=202)
+    async def post_refresh(
+        response: Response,
+        payload: Annotated[RefreshRequest | None, Body()] = None,
+    ) -> dict[str, Any]:
+        if lock.locked() or state.refreshing:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Refresh already in progress (stage: {state.stage})",
+            )
+        no_llm = payload.no_llm if payload is not None else False
+        state.refreshing = True
+        state.stage = "ingesting"
+        _spawn_refresh(no_llm=no_llm)
+        response.status_code = 202
+        return {"started": True, "stage": state.stage}
+
+    app.mount("/data", StaticFiles(directory=str(export_dir)), name="data")
+    app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
+    return app
