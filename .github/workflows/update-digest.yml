@@ -1,6 +1,9 @@
 name: Update Digest and Deploy Pages
 
 on:
+  push:
+    branches:
+      - master
   schedule:
     - cron: "0 */3 * * *"
   workflow_dispatch:
@@ -24,6 +27,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
         with:
@@ -46,7 +54,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: data
-          key: bdnews-sqlite-${{ github.run_id }}
+          key: bdnews-sqlite-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             bdnews-sqlite-
 
@@ -63,13 +71,15 @@ jobs:
       - name: Verify non-empty digest before deploy
         run: |
           uv --directory backend run python -c "
-          import json
           from pathlib import Path
           from bdnews.models import DigestV1
           digest = DigestV1.model_validate_json(Path('../web/dist/data/digest.json').read_text(encoding='utf-8'))
           assert digest.stats.stories_total > 0, 'Aborting deploy: digest contains 0 stories'
           print(f'Verified {digest.stats.stories_total} stories ({digest.stats.sources_synced}/{digest.stats.sources_total} portals synced, llm_mode={digest.llm_mode})')
           "
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
