@@ -187,6 +187,18 @@ class NewsStore:
 
         return (processed, newly_inserted)
 
+    def get_snippets_by_ids(self, article_ids: Sequence[str]) -> dict[str, str]:
+        """Return existing non-empty snippets stored for the given article IDs."""
+        if not article_ids:
+            return {}
+        placeholders = ",".join("?" for _ in article_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id, snippet FROM articles WHERE id IN ({placeholders})",
+                list(article_ids),
+            ).fetchall()
+        return {row["id"]: row["snippet"] for row in rows if row["snippet"]}
+
     def get_active_articles(
         self, window_hours: int, now_utc: datetime
     ) -> list[NormalizedArticle]:
