@@ -58,11 +58,18 @@ def run(
     ] = False,
 ) -> None:
     """Ingest portals, cluster stories, rank importance, analyze framing, and export digest.json."""
+
+    def _on_stage(stage: str, detail: str | None) -> None:
+        if stage != "idle":
+            msg = f"[cyan][{stage}][/cyan] {detail}" if detail else f"[cyan][{stage}][/cyan]"
+            _CONSOLE.print(msg)
+
     digest = run_pipeline(
         config_path=config,
         db_path=db,
         export_dir=export,
         no_llm=no_llm,
+        stage_callback=_on_stage,
     )
     _CONSOLE.print(
         f"[green]Exported[/green] {digest.stats.stories_total} stories "

@@ -7,17 +7,17 @@ from datetime import timedelta
 from typing import Any
 
 import numpy as np
-from google import genai
 from google.genai import types
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from bdnews.config import AppConfig
 from bdnews.models import Cluster, NormalizedArticle
+from bdnews.pipeline.genai_client import create_genai_client
 from bdnews.pipeline.glossary import extract_canonical_tokens
 from bdnews.storage import NewsStore
 
-_EMBED_BATCH_SIZE = 100
+_EMBED_BATCH_SIZE = 50
 _MAX_CLUSTER_SPAN = timedelta(hours=48)
 _MIN_INTRA_CLUSTER_SIM = 0.68
 _OFFLINE_SAME_LANG_SIM = 0.42
@@ -173,12 +173,22 @@ def _fetch_and_cache_embeddings(
     for start in range(0, len(missing_ids), _EMBED_BATCH_SIZE):
         batch_ids = missing_ids[start : start + _EMBED_BATCH_SIZE]
         contents = [
-            f"{by_id[aid].title}\n{by_id[aid].snippet[:240]}".strip() for aid in batch_ids
+            types.Content(
+                parts=[
+                    types.Part.from_text(
+                        text=f"{by_id[aid].title}\n{by_id[aid].snippet[:240]}".strip()
+                    )
+                ]
+            )
+            for aid in batch_ids
         ]
         response = client.models.embed_content(
             model=model,
             contents=contents,
-            config=types.EmbedContentConfig(task_type="CLUSTERING"),
+            config=types.EmbedContentConfig(
+                task_type="CLUSTERING",
+                output_dimensionality=768,
+            ),
         )
         embeddings = getattr(response, "embeddings", None) or []
         if len(embeddings) != len(batch_ids):
@@ -272,7 +282,7 @@ def cluster_articles(
 
     if use_llm:
         embed_model = config.llm.embedding_model
-        active_client = client or genai.Client(api_key=config.llm.api_key)
+        active_client = client or create_genai_client(config)
         try:
             vectors = _fetch_and_cache_embeddings(articles, store, embed_model, active_client)
             if len(vectors) == len(articles):

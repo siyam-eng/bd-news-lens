@@ -6,6 +6,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+from google.genai import types
+
 from bdnews.config import AppConfig, LLMConfig, PerspectiveMeta, SourceConfig
 from bdnews.models import NormalizedArticle
 from bdnews.pipeline.cluster import cluster_articles
@@ -69,10 +71,14 @@ class _FakeEmbedModels:
         self._vec_map = vec_map
         self.calls = 0
 
-    def embed_content(self, *, model: str, contents: list[str], config: object) -> object:
+    def embed_content(
+        self, *, model: str, contents: list[types.Content], config: object
+    ) -> object:
         self.calls += 1
         items = []
-        for text in contents:
+        for entry in contents:
+            assert isinstance(entry, types.Content)
+            text = (entry.parts[0].text or "") if entry.parts else ""
             matched = [0.0, 0.0, 0.0, 1.0]
             for prefix, vec in self._vec_map.items():
                 if prefix in text:

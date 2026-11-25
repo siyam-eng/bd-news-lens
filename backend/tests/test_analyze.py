@@ -19,6 +19,7 @@ from bdnews.pipeline.analyze import (
     analyze_clusters,
     select_clusters_for_analysis,
 )
+from bdnews.pipeline.genai_client import create_genai_client
 from bdnews.storage import NewsStore
 
 
@@ -156,7 +157,14 @@ def test_batching_and_sqlite_cache_hits(tmp_path: Path) -> None:
     fake_client = SimpleNamespace(models=fake_models)
 
     with NewsStore(tmp_path / "news.db") as store:
-        res1 = analyze_clusters(ranked, store, cfg, client=fake_client, retry_delays=(0.0,))
+        res1 = analyze_clusters(
+            ranked,
+            store,
+            cfg,
+            client=fake_client,
+            retry_delays=(0.0,),
+            inter_batch_delay_s=0.0,
+        )
         assert res1.llm_mode == "full"
         assert res1.analysis_model_used == "gemini-4-neon"
         assert res1.api_calls_made == 2  # 3 items / batch_size=2 -> 2 calls
@@ -164,7 +172,14 @@ def test_batching_and_sqlite_cache_hits(tmp_path: Path) -> None:
         assert res1.stories_analyzed == 3
 
         # Re-run unchanged clusters -> 0 API calls, 3 cache hits
-        res2 = analyze_clusters(ranked, store, cfg, client=fake_client, retry_delays=(0.0,))
+        res2 = analyze_clusters(
+            ranked,
+            store,
+            cfg,
+            client=fake_client,
+            retry_delays=(0.0,),
+            inter_batch_delay_s=0.0,
+        )
         assert res2.api_calls_made == 0
         assert res2.cache_hits == 3
         assert len(fake_models.calls) == 2
@@ -177,7 +192,14 @@ def test_three_tier_degradation_neon_to_hydrogen_to_no_llm(tmp_path: Path) -> No
     # Neon fails (429) -> Hydrogen succeeds
     fake_client_t2 = SimpleNamespace(models=_FakeModels(fail_models={"gemini-4-neon"}))
     with NewsStore(tmp_path / "t2.db") as store:
-        res_t2 = analyze_clusters(ranked, store, cfg, client=fake_client_t2, retry_delays=(0.0,))
+        res_t2 = analyze_clusters(
+            ranked,
+            store,
+            cfg,
+            client=fake_client_t2,
+            retry_delays=(0.0,),
+            inter_batch_delay_s=0.0,
+        )
         assert res_t2.llm_mode == "fallback_model"
         assert res_t2.analysis_model_used == "gemini-4-hydrogen"
         assert res_t2.stories_analyzed == 2
@@ -187,7 +209,23 @@ def test_three_tier_degradation_neon_to_hydrogen_to_no_llm(tmp_path: Path) -> No
         models=_FakeModels(fail_models={"gemini-4-neon", "gemini-4-hydrogen"})
     )
     with NewsStore(tmp_path / "t3.db") as store:
-        res_t3 = analyze_clusters(ranked, store, cfg, client=fake_client_t3, retry_delays=(0.0,))
+        res_t3 = analyze_clusters(
+            ranked,
+            store,
+            cfg,
+            client=fake_client_t3,
+            retry_delays=(0.0,),
+            inter_batch_delay_s=0.0,
+        )
         assert res_t3.llm_mode == "no_llm"
         assert res_t3.analysis_model_used is None
         assert res_t3.stories_analyzed == 0
+
+
+def test_create_genai_client_bounds_timeout_and_disables_hidden_retries() -> None:
+    cfg = _cfg()
+    client = create_genai_client(cfg)
+    http_opts = client._api_client._http_options
+    assert http_opts.timeout == cfg.llm.timeout_seconds * 1000
+    assert http_opts.retry_options is not None
+    assert http_opts.retry_options.attempts == 1

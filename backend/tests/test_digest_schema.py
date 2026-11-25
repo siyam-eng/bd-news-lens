@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import httpx
 import respx
+from google.genai import types
 
 from bdnews.models import ClusterAnalysisItem, DigestV1
 from bdnews.pipeline.analyze import BatchAnalysisResponse
@@ -17,10 +18,13 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 class _MockGenAIModels:
-    def embed_content(self, *, model: str, contents: list[str], config: object) -> object:
+    def embed_content(
+        self, *, model: str, contents: list[types.Content], config: object
+    ) -> object:
         # Place Bangladesh Bank / নীতি সুদহার articles together; others orthogonal
         vectors = []
-        for text in contents:
+        for entry in contents:
+            text = (entry.parts[0].text or "") if entry.parts else ""
             if "বাংলাদেশ ব্যাংক" in text or "Bangladesh Bank" in text:
                 vectors.append(SimpleNamespace(values=[1.0, 0.0, 0.0, 0.0]))
             else:

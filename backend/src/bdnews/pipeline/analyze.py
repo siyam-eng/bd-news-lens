@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
@@ -19,6 +18,7 @@ from bdnews.models import (
     RankedCluster,
     TopicLiteral,
 )
+from bdnews.pipeline.genai_client import create_genai_client
 from bdnews.pipeline.rank import heuristic_topic
 from bdnews.storage import NewsStore
 
@@ -182,6 +182,7 @@ def _run_model_pass(
     config: AppConfig,
     client: Any,
     retry_delays: tuple[float, ...],
+    inter_batch_delay_s: float = 1.0,
 ) -> tuple[dict[str, ClusterAnalysisItem], int, int, bool]:
     """Attempt cache lookup + batched Gemini calls for a single model.
 
@@ -206,8 +207,11 @@ def _run_model_pass(
     failed = False
     batch_size = config.llm.batch_size
     sources_by_id = config.sources_by_id
+    batch_starts = list(range(0, len(uncached), batch_size))
 
-    for start in range(0, len(uncached), batch_size):
+    for idx, start in enumerate(batch_starts):
+        if idx > 0 and inter_batch_delay_s > 0:
+            time.sleep(inter_batch_delay_s)
         batch = uncached[start : start + batch_size]
         try:
             items = _call_batch_with_retries(client, model, batch, sources_by_id, retry_delays)
@@ -233,6 +237,7 @@ def analyze_clusters(
     client: Any | None = None,
     no_llm: bool = False,
     retry_delays: tuple[float, ...] = (2.0, 5.0),
+    inter_batch_delay_s: float = 1.0,
 ) -> AnalysisResult:
     """Analyze selected clusters via primary -> fallback -> --no-llm degradation chain."""
     selected = select_clusters_for_analysis(
@@ -263,13 +268,19 @@ def analyze_clusters(
             stories_analyzed=0,
         )
 
-    active_client = client or genai.Client(api_key=config.llm.api_key)
+    active_client = client or create_genai_client(config)
     primary_model = config.llm.primary_model
     fallback_model = config.llm.fallback_model
 
     # Tier 1: Primary model (gemini-4-neon)
     tier1_results, api_calls, cache_hits, tier1_failed = _run_model_pass(
-        selected, primary_model, store, config, active_client, retry_delays
+        selected,
+        primary_model,
+        store,
+        config,
+        active_client,
+        retry_delays,
+        inter_batch_delay_s=inter_batch_delay_s,
     )
     analyses: dict[str, ClusterAnalysisItem] = dict(tier1_results)
 
@@ -286,7 +297,13 @@ def analyze_clusters(
     # Tier 2: Fallback model (gemini-4-hydrogen) for remaining clusters
     remaining = [rc for rc in selected if rc.cluster.cluster_id not in analyses]
     tier2_results, t2_calls, t2_hits, tier2_failed = _run_model_pass(
-        remaining, fallback_model, store, config, active_client, retry_delays
+        remaining,
+        fallback_model,
+        store,
+        config,
+        active_client,
+        retry_delays,
+        inter_batch_delay_s=inter_batch_delay_s,
     )
     analyses.update(tier2_results)
     api_calls += t2_calls
