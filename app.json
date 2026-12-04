@@ -43,6 +43,11 @@
     "DATABASE_URL_UNPOOLED": {
       "description": "Optional direct/unpooled Neon Postgres connection URI for schema DDL.",
       "required": false
+    },
+    "WEB_CONCURRENCY": {
+      "description": "Pin Uvicorn to 1 worker process so 512 MB Basic dynos stay under memory quota and keep in-process refresh locks consistent.",
+      "value": "1",
+      "required": false
     }
   }
 }
