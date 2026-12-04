@@ -80,38 +80,27 @@
     actionError = null;
   }
 
-  async function saveEdit(e: SubmitEvent, id: string) {
+  function saveEdit(e: SubmitEvent, id: string) {
     e.preventDefault();
-    if (busyId) return;
-    busyId = id;
     actionError = null;
-    try {
-      await onUpdateAnnotation(id, {
-        note_type: editNoteType,
-        theme_id: editThemeId ? editThemeId : null,
-        note_body: editNoteBody.trim(),
-      });
-      editingId = null;
-    } catch (err) {
+    const payload = {
+      note_type: editNoteType,
+      theme_id: editThemeId ? editThemeId : null,
+      note_body: editNoteBody.trim(),
+    };
+    editingId = null;
+    void Promise.resolve(onUpdateAnnotation(id, payload)).catch((err) => {
       actionError = err instanceof Error ? err.message : "Failed to update annotation";
-    } finally {
-      busyId = null;
-    }
+    });
   }
 
-  async function confirmDelete(id: string) {
-    if (busyId) return;
-    busyId = id;
+  function confirmDelete(id: string) {
     actionError = null;
-    try {
-      await onDeleteAnnotation(id);
-      if (confirmingDeleteId === id) confirmingDeleteId = null;
-      if (editingId === id) editingId = null;
-    } catch (err) {
+    if (confirmingDeleteId === id) confirmingDeleteId = null;
+    if (editingId === id) editingId = null;
+    void Promise.resolve(onDeleteAnnotation(id)).catch((err) => {
       actionError = err instanceof Error ? err.message : "Failed to delete annotation";
-    } finally {
-      busyId = null;
-    }
+    });
   }
 </script>
 

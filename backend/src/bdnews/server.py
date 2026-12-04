@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import inspect
 import json
+import threading
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -15,6 +17,7 @@ from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
 from fastapi import Body, FastAPI, HTTPException, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -42,6 +45,8 @@ class StatusResponse(BaseModel):
     last_run_at: str | None = None
     last_error: str | None = None
     llm_enabled: bool
+    database_backend: str = "sqlite"
+    database_ok: bool = True
 
 
 @dataclass
@@ -79,6 +84,8 @@ def create_app(
     editorials_db_path: Path | None = None,
     editorials_fetch_fn: Callable[..., Any] | None = None,
     editorials_grade_fn: Callable[..., Any] | None = None,
+    database_url: str | None = None,
+    unpooled_url: str | None = None,
 ) -> FastAPI:
     """Create the local FastAPI application for BD News Lens."""
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -102,6 +109,8 @@ def create_app(
         llm_config_path=config_path,
         fetch_fn=editorials_fetch_fn,
         grade_fn=editorials_grade_fn,
+        database_url=database_url,
+        unpooled_url=unpooled_url,
     )
 
     lock = asyncio.Lock()
@@ -120,6 +129,10 @@ def create_app(
             state.stage_detail = "Starting refresh"
             state.last_error = None
             try:
+                extra_db_kwargs: dict[str, Any] = {}
+                if database_url is not None:
+                    extra_db_kwargs["database_url"] = database_url
+                    extra_db_kwargs["unpooled_url"] = unpooled_url
                 if inspect.iscoroutinefunction(active_runner):
                     await active_runner(
                         config_path=config_path,
@@ -127,6 +140,7 @@ def create_app(
                         export_dir=export_dir,
                         no_llm=no_llm,
                         stage_callback=_on_stage,
+                        **extra_db_kwargs,
                     )
                 else:
                     await asyncio.to_thread(
@@ -136,6 +150,7 @@ def create_app(
                         export_dir=export_dir,
                         no_llm=no_llm,
                         stage_callback=_on_stage,
+                        **extra_db_kwargs,
                     )
                 state.last_run_at = datetime.now(DHAKA_TZ).isoformat(timespec="seconds")
             except Exception as exc:
@@ -177,9 +192,27 @@ def create_app(
             await editorials_controller.shutdown()
 
     app = FastAPI(title="BD News Lens Local Server", lifespan=lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+    ping_lock = threading.Lock()
+    last_ping_ok = True
+    last_ping_ts = time.monotonic()
+    ping_ttl_seconds = 30.0
+
+    def _get_cached_db_ok() -> bool:
+        nonlocal last_ping_ok, last_ping_ts
+        now = time.monotonic()
+        with ping_lock:
+            if (now - last_ping_ts) < ping_ttl_seconds:
+                return last_ping_ok
+        ok = editorials_controller.store.ping()
+        with ping_lock:
+            last_ping_ok = ok
+            last_ping_ts = time.monotonic()
+        return ok
 
     @app.get("/api/status", response_model=StatusResponse)
-    async def get_status() -> StatusResponse:
+    def get_status() -> StatusResponse:
         cfg = load_config(config_path)
         llm_enabled = bool(cfg.llm.api_key) and not cfg.llm.no_llm
         return StatusResponse(
@@ -190,6 +223,8 @@ def create_app(
             last_run_at=state.last_run_at,
             last_error=state.last_error,
             llm_enabled=llm_enabled,
+            database_backend=editorials_controller.store.backend,
+            database_ok=_get_cached_db_ok(),
         )
 
     @app.post("/api/refresh", status_code=202)

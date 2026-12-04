@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../src/App.svelte";
+import { clearEditorialCaches } from "../src/lib/editorialCache";
 import type {
   EditorialAnnotation,
   EditorialArticleDetail,
@@ -473,6 +474,7 @@ function createApiMock(options: { localMode?: boolean } = {}) {
 describe("BCS Editorial Reader & Essay Notebook integration", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    clearEditorialCaches();
     localStorage.clear();
     sessionStorage.clear();
     if (typeof window !== "undefined") {
@@ -912,5 +914,167 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
       );
     });
     expect(mdTextarea.scrollTop).toBe(240);
+  });
+
+  it("applies optimistic highlights, in-flight delete reconciliation, bookmark rollback, and hover prefetch", async () => {
+    const digest = makeDigest();
+    const meta = makeMeta();
+    const articles = makeArticles();
+
+    let resolveCreate!: (res: Response) => void;
+    let rejectBookmarkPatch!: (err: Error) => void;
+    const deletedIds: string[] = [];
+    const getDetailCalls: string[] = [];
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const pathname = url.pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (pathname.endsWith("/data/digest.json")) {
+        return new Response(JSON.stringify(digest), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (pathname.endsWith("/api/status")) {
+        return new Response(
+          JSON.stringify({
+            mode: "local",
+            refreshing: false,
+            stage: "idle",
+            stage_detail: null,
+            last_run_at: "2026-12-04T14:00:00+06:00",
+            last_error: null,
+            llm_enabled: false,
+            database_backend: "postgres",
+            database_ok: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (pathname.endsWith("/api/editorials/meta")) {
+        return new Response(JSON.stringify(meta), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (pathname.endsWith("/api/editorials") && method === "GET") {
+        return new Response(
+          JSON.stringify({ total: articles.length, articles }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (pathname.endsWith("/api/editorials/ed_1") && method === "GET") {
+        getDetailCalls.push(pathname);
+        return new Response(JSON.stringify(articles[0]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (pathname.endsWith("/api/editorials/ed_1") && method === "PATCH") {
+        return await new Promise<Response>((_, reject) => {
+          rejectBookmarkPatch = reject;
+        });
+      }
+      if (pathname.endsWith("/api/annotations") && method === "POST") {
+        return await new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      if (pathname.includes("/api/annotations/") && method === "DELETE") {
+        const annId = pathname.split("/").pop() || "";
+        deletedIds.push(annId);
+        return new Response(null, { status: 204 });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    render(App);
+    await waitFor(() => {
+      expect(screen.getByText("News Headline Sample")).toBeTruthy();
+    });
+
+    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await waitFor(() => {
+      expect(screen.getByText("Restoring Credibility in Banking Governance")).toBeTruthy();
+    });
+
+    // 1. Hovering prefetches detail before click
+    const card = document.querySelector(".editorial-card") as HTMLElement;
+    await fireEvent.mouseEnter(card);
+    await waitFor(() => {
+      expect(getDetailCalls.length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Click opens instantly from cache
+    await fireEvent.click(screen.getByText("Restoring Credibility in Banking Governance"));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Resilient banking oversight requires independent supervision/i)
+      ).toBeTruthy();
+    });
+
+    // 2. Bookmark toggles optimistically, then rolls back cleanly if PATCH fails
+    const bookmarkBtn = screen.getByRole("button", { name: /Read Later/i });
+    await fireEvent.click(bookmarkBtn);
+    expect(bookmarkBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(bookmarkBtn.textContent).toContain("Saved for Later");
+
+    rejectBookmarkPatch(new Error("Network offline"));
+    await waitFor(() => {
+      expect(bookmarkBtn.getAttribute("aria-pressed")).toBe("false");
+      expect(screen.getByRole("alert").textContent).toContain("Network offline");
+    });
+
+    // 3. Highlighting creates optimistically BEFORE POST resolves, and deleting in-flight cleans up on resolve
+    const para0 = document.querySelector('p[data-paragraph-index="0"]') as HTMLElement;
+    await fireEvent.click(para0);
+    const popover = await screen.findByLabelText("Create editorial annotation");
+    const textarea = within(popover).getByPlaceholderText(/Meaning, context/i);
+    await fireEvent.input(textarea, {
+      target: { value: "Optimistic banking note before server responds." },
+    });
+    await fireEvent.click(within(popover).getByRole("button", { name: "Save Note" }));
+
+    // Immediately visible in DOM + Syncing pill shown while POST is still pending!
+    expect(screen.queryByLabelText("Create editorial annotation")).toBeNull();
+    expect(screen.getByText("Optimistic banking note before server responds.")).toBeTruthy();
+    expect(screen.getByText(/Syncing/)).toBeTruthy();
+
+    // Delete that optimistic note BEFORE POST /api/annotations resolves
+    const sidebar = screen.getByLabelText("Editorial notes and highlights");
+    const deleteButtons = within(sidebar).getAllByRole("button", { name: "Delete" });
+    await fireEvent.click(deleteButtons[0]);
+    await fireEvent.click(within(sidebar).getByRole("button", { name: "Confirm" }));
+
+    expect(within(sidebar).queryByText("Optimistic banking note before server responds.")).toBeNull();
+    expect(deletedIds).toEqual([]);
+
+    // Now resolve the delayed POST -> client must automatically DELETE the real server ID!
+    const createdPayload: EditorialAnnotation = {
+      id: "ann_deferred_99",
+      article_id: "ed_1",
+      paragraph_index: 0,
+      start_offset: 0,
+      end_offset: 9,
+      quote_text: "Resilient",
+      note_type: "vocabulary",
+      theme_id: "economy_development",
+      note_body: "Optimistic banking note before server responds.",
+      created_at: "2026-12-04T10:00:00Z",
+      updated_at: "2026-12-04T10:00:00Z",
+    };
+    resolveCreate(
+      new Response(JSON.stringify(createdPayload), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    await waitFor(() => {
+      expect(deletedIds).toContain("ann_deferred_99");
+    });
   });
 });

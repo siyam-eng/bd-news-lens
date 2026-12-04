@@ -232,27 +232,26 @@
     };
     window.addEventListener("hashchange", onHashChange);
 
-    void (async () => {
-      const [digestResult, statusResult] = await Promise.allSettled([
-        loadDigest(),
-        detectLocalMode(),
-      ]);
-
-      const detectedStatus = statusResult.status === "fulfilled" ? statusResult.value : null;
-      localStatus = detectedStatus;
-      localChecked = true;
-
-      if (digestResult.status === "fulfilled") {
-        digest = digestResult.value;
-      } else {
-        const err = digestResult.reason;
+    void loadDigest()
+      .then((loaded) => {
+        digest = loaded;
+      })
+      .catch((err) => {
         loadError = err instanceof Error ? err.message : String(err);
-      }
+      });
 
-      if (detectedStatus?.refreshing) {
-        void pollUntilIdle();
-      }
-    })();
+    void detectLocalMode()
+      .then((detectedStatus) => {
+        localStatus = detectedStatus;
+        localChecked = true;
+        if (detectedStatus?.refreshing) {
+          void pollUntilIdle();
+        }
+      })
+      .catch(() => {
+        localStatus = null;
+        localChecked = true;
+      });
 
     return () => {
       cleanupTheme();

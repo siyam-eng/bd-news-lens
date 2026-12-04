@@ -3,10 +3,19 @@
   import {
     buildExportMarkdownUrl,
     deleteAnnotation,
-    fetchEditorialsMeta,
     listAnnotations,
     updateAnnotation,
   } from "../../lib/editorialApi";
+  import {
+    fetchMetaCached,
+    getCachedMeta,
+    getCachedNotebook,
+    invalidateNotebookCaches,
+    patchCachedArticleSummary,
+    prefetchArticle,
+    removeCachedArticle,
+    setCachedNotebook,
+  } from "../../lib/editorialCache";
   import {
     NOTE_TYPE_META,
     NOTE_TYPE_ORDER,
@@ -24,6 +33,7 @@
   let themes: BcsThemeMeta[] = $state([]);
   let rawAnnotations: NotebookAnnotationItem[] = $state([]);
   let loading = $state(true);
+  let refreshingList = $state(false);
   let error: string | null = $state(null);
 
   let selectedTheme = $state("all"); // "all" | "untagged" | themeId
@@ -106,10 +116,28 @@
     })
   );
 
+  function buildNotebookCacheKey(): string {
+    return JSON.stringify({
+      theme: selectedTheme,
+      noteType: selectedNoteType,
+      q: searchQuery.trim(),
+    });
+  }
+
   async function loadNotebook() {
     const seq = ++requestSeq;
-    loading = true;
+    const cacheKey = buildNotebookCacheKey();
+    const cached = getCachedNotebook(cacheKey);
     error = null;
+    if (cached) {
+      rawAnnotations = cached;
+      loading = false;
+      refreshingList = true;
+    } else if (rawAnnotations.length > 0) {
+      refreshingList = true;
+    } else {
+      loading = true;
+    }
     try {
       const resp = await listAnnotations({
         theme:
@@ -121,12 +149,14 @@
       });
       if (destroyed || seq !== requestSeq) return;
       rawAnnotations = resp.annotations;
+      setCachedNotebook(cacheKey, resp.annotations);
     } catch (err) {
       if (destroyed || seq !== requestSeq) return;
       error = err instanceof Error ? err.message : "Failed to load notebook annotations";
     } finally {
       if (!destroyed && seq === requestSeq) {
         loading = false;
+        refreshingList = false;
       }
     }
   }
@@ -157,50 +187,82 @@
     actionError = null;
   }
 
-  async function saveEdit(e: SubmitEvent, id: string) {
+  function saveEdit(e: SubmitEvent, id: string) {
     e.preventDefault();
-    if (busyId) return;
-    busyId = id;
+    const snapshot = rawAnnotations.find((item) => item.id === id);
+    if (!snapshot) return;
+
+    const payload = {
+      note_type: editNoteType,
+      theme_id: editThemeId ? editThemeId : null,
+      note_body: editNoteBody.trim(),
+    };
+    const optimisticItem: NotebookAnnotationItem = {
+      ...snapshot,
+      note_type: payload.note_type,
+      theme_id: payload.theme_id,
+      note_body: payload.note_body,
+      updated_at: new Date().toISOString(),
+    };
+
+    rawAnnotations = rawAnnotations.map((item) => (item.id === id ? optimisticItem : item));
+    editingId = null;
     actionError = null;
-    try {
-      const updated = await updateAnnotation(id, {
-        note_type: editNoteType,
-        theme_id: editThemeId ? editThemeId : null,
-        note_body: editNoteBody.trim(),
+    invalidateNotebookCaches();
+    removeCachedArticle(snapshot.article_id);
+
+    void updateAnnotation(id, payload)
+      .then((updated) => {
+        if (destroyed) return;
+        rawAnnotations = rawAnnotations.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                note_type: updated.note_type,
+                theme_id: updated.theme_id,
+                note_body: updated.note_body,
+                updated_at: updated.updated_at,
+              }
+            : item
+        );
+        setCachedNotebook(buildNotebookCacheKey(), rawAnnotations);
+      })
+      .catch((err) => {
+        if (destroyed) return;
+        rawAnnotations = rawAnnotations.map((item) => (item.id === id ? snapshot : item));
+        actionError = err instanceof Error ? err.message : "Failed to update note";
       });
-      rawAnnotations = rawAnnotations.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              note_type: updated.note_type,
-              theme_id: updated.theme_id,
-              note_body: updated.note_body,
-              updated_at: updated.updated_at,
-            }
-          : item
-      );
-      editingId = null;
-    } catch (err) {
-      actionError = err instanceof Error ? err.message : "Failed to update note";
-    } finally {
-      busyId = null;
-    }
   }
 
-  async function confirmDelete(id: string) {
-    if (busyId) return;
-    busyId = id;
+  function confirmDelete(id: string) {
+    const snapshotIndex = rawAnnotations.findIndex((item) => item.id === id);
+    if (snapshotIndex === -1) return;
+    const snapshot = rawAnnotations[snapshotIndex];
+
+    const remaining = rawAnnotations.filter((item) => item.id !== id);
+    rawAnnotations = remaining;
+    if (confirmingDeleteId === id) confirmingDeleteId = null;
+    if (editingId === id) editingId = null;
     actionError = null;
-    try {
-      await deleteAnnotation(id);
-      rawAnnotations = rawAnnotations.filter((item) => item.id !== id);
-      if (confirmingDeleteId === id) confirmingDeleteId = null;
-      if (editingId === id) editingId = null;
-    } catch (err) {
-      actionError = err instanceof Error ? err.message : "Failed to delete note";
-    } finally {
-      busyId = null;
-    }
+    invalidateNotebookCaches();
+    removeCachedArticle(snapshot.article_id);
+    const remainingForArticle = remaining.filter(
+      (item) => item.article_id === snapshot.article_id
+    ).length;
+    patchCachedArticleSummary(snapshot.article_id, { annotation_count: remainingForArticle });
+
+    void deleteAnnotation(id)
+      .then(() => {
+        if (destroyed) return;
+        setCachedNotebook(buildNotebookCacheKey(), rawAnnotations);
+      })
+      .catch((err) => {
+        if (destroyed) return;
+        const restored = [...rawAnnotations];
+        restored.splice(Math.min(snapshotIndex, restored.length), 0, snapshot);
+        rawAnnotations = restored;
+        actionError = err instanceof Error ? err.message : "Failed to delete note";
+      });
   }
 
   function formatDate(iso: string): string {
@@ -214,10 +276,14 @@
   }
 
   onMount(() => {
+    const existingMeta = getCachedMeta();
+    if (existingMeta) {
+      themes = existingMeta.themes;
+    }
     void (async () => {
       try {
         const [meta] = await Promise.all([
-          fetchEditorialsMeta().catch(() => null),
+          fetchMetaCached().catch(() => null),
           loadNotebook(),
         ]);
         if (!destroyed && meta) {
@@ -344,6 +410,8 @@
         <button
           type="button"
           class="source-citation-btn"
+          onmouseenter={() => prefetchArticle(item.article_id)}
+          onfocusin={() => prefetchArticle(item.article_id)}
           onclick={() => onOpenArticle(item.article_id, item.id)}
         >
           <span class="citation-title">{item.article_title}</span>
@@ -458,9 +526,9 @@
     <p class="error-banner" role="alert">{actionError}</p>
   {/if}
 
-  {#if loading}
+  {#if loading && rawAnnotations.length === 0}
     <div class="state-card">Loading saved notes...</div>
-  {:else if visibleAnnotations.length === 0}
+  {:else if visibleAnnotations.length === 0 && !refreshingList}
     <div class="state-card">
       <p class="empty-heading">No highlights or essay notes match these filters.</p>
       <p class="empty-copy">

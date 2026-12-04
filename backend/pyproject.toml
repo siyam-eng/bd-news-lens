@@ -23,6 +23,7 @@ dependencies = [
     "typer>=0.15",
     "rich>=13.0",
     "python-dotenv>=1.0",
+    "psycopg[binary,pool]>=3.2",
 ]
 
 [dependency-groups]

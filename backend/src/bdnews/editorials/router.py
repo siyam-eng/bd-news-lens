@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import inspect
 import os
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -48,6 +50,7 @@ from bdnews.editorials.models import (
     EditorialsMetaResponse,
     EditorialSort,
     EditorialSourceMeta,
+    EditorialSourceRunRecord,
     EditorialThemeMeta,
     GradeEditorialsRequest,
     ImportUrlPreviewResponse,
@@ -90,21 +93,55 @@ class EditorialsController:
         llm_config_path: Path | None = None,
         fetch_fn: Callable[..., Any] | None = None,
         grade_fn: Callable[..., Any] | None = None,
+        database_url: str | None = None,
+        unpooled_url: str | None = None,
     ) -> None:
         self.config_path = config_path
         self.llm_config_path = llm_config_path
-        self.store = EditorialStore(db_path)
+        self.store = EditorialStore(
+            db_path,
+            database_url=database_url,
+            unpooled_url=unpooled_url,
+        )
         self.lock = asyncio.Lock()
         self.state = _EditorialsState()
         self.background_tasks: set[asyncio.Task[Any]] = set()
         self._fetch_fn = fetch_fn or fetch_all_editorial_sources
         self._grade_fn = grade_fn
+        self._meta_lock = threading.Lock()
+        self._meta_cache_ttl = 15.0
+        self._meta_cache: (
+            tuple[float, dict[str, EditorialSourceRunRecord], tuple[int, int]] | None
+        ) = None
 
         persisted_last = self.store.get_last_run_at()
         if persisted_last is not None:
             self.state.last_run_at = persisted_last.astimezone(DHAKA_TZ).isoformat(
                 timespec="seconds"
             )
+
+    def invalidate_meta_cache(self) -> None:
+        with self._meta_lock:
+            self._meta_cache = None
+
+    def get_meta_snapshot(self) -> tuple[dict[str, EditorialSourceRunRecord], tuple[int, int]]:
+        """Return (latest_runs, grading_stats) with a short TTL cache to avoid 2 extra RTTs."""
+        now = time.monotonic()
+        with self._meta_lock:
+            cached = self._meta_cache
+            if (
+                cached is not None
+                and not self.state.refreshing
+                and not self.state.grading
+                and (now - cached[0]) < self._meta_cache_ttl
+            ):
+                return (cached[1], cached[2])
+
+        latest_runs = self.store.get_latest_source_runs()
+        grading_stats = self.store.get_grading_stats()
+        with self._meta_lock:
+            self._meta_cache = (time.monotonic(), latest_runs, grading_stats)
+        return (latest_runs, grading_stats)
 
     def load_cfg(self) -> EditorialsConfig:
         if self.config_path is None:
@@ -184,6 +221,7 @@ class EditorialsController:
                 self.state.last_error = str(exc)
             finally:
                 self.state.refreshing = False
+                self.invalidate_meta_cache()
 
     async def _execute_grade(self, *, force_regrade: bool, max_articles: int) -> None:
         async with self.lock:
@@ -197,6 +235,7 @@ class EditorialsController:
                 self.state.last_grade_error = str(exc)
             finally:
                 self.state.grading = False
+                self.invalidate_meta_cache()
 
     def spawn_refresh(self) -> asyncio.Task[Any]:
         task = asyncio.create_task(self._execute_refresh())
@@ -226,9 +265,9 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
     store = controller.store
 
     @router.get("/editorials/meta", response_model=EditorialsMetaResponse)
-    async def get_editorials_meta() -> EditorialsMetaResponse:
+    def get_editorials_meta() -> EditorialsMetaResponse:
         cfg = controller.load_cfg()
-        latest_runs = store.get_latest_source_runs()
+        latest_runs, (llm_graded_count, total_articles_count) = controller.get_meta_snapshot()
         themes = [
             EditorialThemeMeta(
                 id=t.id,
@@ -256,7 +295,6 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
                 )
             )
         api_key, _, _ = controller.resolve_llm_settings()
-        llm_graded_count, total_articles_count = store.get_grading_stats()
         return EditorialsMetaResponse(
             refreshing=controller.state.refreshing,
             last_run_at=controller.state.last_run_at,
@@ -271,7 +309,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         )
 
     @router.get("/editorials", response_model=EditorialListResponse)
-    async def list_editorials(
+    def list_editorials(
         scope: EditorialScope | None = None,
         source_id: str | None = None,
         theme: str | None = None,
@@ -351,7 +389,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         return {"started": True}
 
     @router.post("/editorials/manual", status_code=201, response_model=EditorialArticleDetail)
-    async def create_manual_editorial(
+    def create_manual_editorial(
         payload: ManualEditorialRequest,
     ) -> EditorialArticleDetail:
         cfg = controller.load_cfg()
@@ -396,7 +434,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         )
 
         try:
-            return store.insert_manual_article(
+            detail = store.insert_manual_article(
                 source_name=source_name,
                 scope=payload.scope,
                 language=language,
@@ -411,6 +449,8 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
                 paragraphs=paragraphs,
                 themes=themes,
             )
+            controller.invalidate_meta_cache()
+            return detail
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -440,7 +480,8 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
             response.status_code = 200
             return preview
 
-        article_id, _ = store.insert_scraped_article(
+        article_id, _ = await asyncio.to_thread(
+            store.insert_scraped_article,
             article_id=article_id_for_url(preview.url),
             source_id="url_import",
             source_name=preview.source_name,
@@ -458,21 +499,22 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
             themes=preview.themes,
             is_manual=False,
         )
-        detail = store.get_article(article_id)
+        detail = await asyncio.to_thread(store.get_article, article_id)
         if detail is None:
             raise HTTPException(status_code=500, detail="Failed to load imported editorial")
+        controller.invalidate_meta_cache()
         response.status_code = 201
         return detail
 
     @router.get("/editorials/{article_id}", response_model=EditorialArticleDetail)
-    async def get_editorial(article_id: str) -> EditorialArticleDetail:
+    def get_editorial(article_id: str) -> EditorialArticleDetail:
         detail = store.get_article(article_id)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"Editorial {article_id!r} not found")
         return detail
 
     @router.patch("/editorials/{article_id}", response_model=EditorialArticleDetail)
-    async def patch_editorial(
+    def patch_editorial(
         article_id: str,
         payload: PatchEditorialRequest,
     ) -> EditorialArticleDetail:
@@ -522,14 +564,15 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         return detail
 
     @router.delete("/editorials/{article_id}", status_code=204)
-    async def delete_editorial(article_id: str) -> Response:
+    def delete_editorial(article_id: str) -> Response:
         deleted = store.delete_article(article_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Editorial {article_id!r} not found")
+        controller.invalidate_meta_cache()
         return Response(status_code=204)
 
     @router.get("/annotations", response_model=AnnotationListResponse)
-    async def list_annotations(
+    def list_annotations(
         article_id: str | None = None,
         theme: str | None = None,
         note_type: NoteType | None = None,
@@ -544,7 +587,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         return AnnotationListResponse(total=len(items), annotations=items)
 
     @router.get("/annotations/export.md")
-    async def export_annotations_markdown(
+    def export_annotations_markdown(
         theme: str | None = None,
         note_type: NoteType | None = None,
         q: str | None = None,
@@ -561,7 +604,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         )
 
     @router.post("/annotations", status_code=201, response_model=EditorialAnnotation)
-    async def create_annotation(payload: CreateAnnotationRequest) -> EditorialAnnotation:
+    def create_annotation(payload: CreateAnnotationRequest) -> EditorialAnnotation:
         try:
             return store.create_annotation(payload)
         except KeyError as exc:
@@ -570,7 +613,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.patch("/annotations/{annotation_id}", response_model=EditorialAnnotation)
-    async def patch_annotation(
+    def patch_annotation(
         annotation_id: str,
         payload: PatchAnnotationRequest,
     ) -> EditorialAnnotation:
@@ -582,7 +625,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         return updated
 
     @router.delete("/annotations/{annotation_id}", status_code=204)
-    async def delete_annotation(annotation_id: str) -> Response:
+    def delete_annotation(annotation_id: str) -> Response:
         deleted = store.delete_annotation(annotation_id)
         if not deleted:
             raise HTTPException(

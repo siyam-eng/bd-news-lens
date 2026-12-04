@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
+import psycopg
 import typer
 import uvicorn
-from dotenv import load_dotenv
 from rich.console import Console
 from rich.table import Table
 
 from bdnews import __version__
 from bdnews.config import DEFAULT_ANALYSIS_MODELS, load_config
+from bdnews.db import load_project_env, resolve_database_urls
 from bdnews.editorials.config import load_editorials_config
 from bdnews.editorials.fetcher import fetch_all_editorial_sources
 from bdnews.editorials.grader import grade_editorials_with_llm
@@ -30,10 +32,18 @@ app = typer.Typer(
 )
 sources_app = typer.Typer(help="Inspect and validate configured Bangladesh news portals.")
 editorials_app = typer.Typer(help="Fetch and inspect BCS editorial and opinion sources.")
+db_app = typer.Typer(help="Manage Neon Postgres schema migrations and SQLite data imports.")
 app.add_typer(sources_app, name="sources")
 app.add_typer(editorials_app, name="editorials")
+app.add_typer(db_app, name="db")
 
 _CONSOLE = Console()
+
+
+def _resolve_cli_db_urls(use_sqlite: bool) -> tuple[str | None, str | None]:
+    if use_sqlite:
+        return (None, None)
+    return resolve_database_urls()
 
 
 @app.callback()
@@ -62,8 +72,14 @@ def run(
         bool,
         typer.Option("--no-llm", help="Run without Gemini API calls (TF-IDF + native headlines)"),
     ] = False,
+    use_sqlite: Annotated[
+        bool,
+        typer.Option("--sqlite", help="Force local SQLite even when DATABASE_URL is set"),
+    ] = False,
 ) -> None:
     """Ingest portals, cluster stories, rank importance, analyze framing, and export digest.json."""
+    load_project_env(config)
+    database_url, unpooled_url = _resolve_cli_db_urls(use_sqlite)
 
     def _on_stage(stage: str, detail: str | None) -> None:
         if stage != "idle":
@@ -76,6 +92,8 @@ def run(
         export_dir=export,
         no_llm=no_llm,
         stage_callback=_on_stage,
+        database_url=database_url,
+        unpooled_url=unpooled_url,
     )
     _CONSOLE.print(
         f"[green]Exported[/green] {digest.stats.stories_total} stories "
@@ -124,11 +142,18 @@ def serve(
             help="Path to editorials SQLite DB (defaults to sibling of --db)",
         ),
     ] = None,
+    use_sqlite: Annotated[
+        bool,
+        typer.Option("--sqlite", help="Force local SQLite even when DATABASE_URL is set"),
+    ] = False,
 ) -> None:
     """Serve the local BD News Lens dashboard with live /api/refresh support."""
-    env_file = config.resolve().parent.parent / ".env"
-    if env_file.is_file():
-        load_dotenv(dotenv_path=env_file, override=False)
+    load_project_env(config)
+    database_url, unpooled_url = _resolve_cli_db_urls(use_sqlite)
+    if database_url:
+        _CONSOLE.print("[cyan]Database backend:[/cyan] Neon Postgres (pooled)")
+    else:
+        _CONSOLE.print(f"[cyan]Database backend:[/cyan] SQLite ({db})")
 
     fastapi_app = create_app(
         config_path=config,
@@ -138,6 +163,8 @@ def serve(
         auto_refresh_minutes=auto_refresh_minutes or None,
         editorials_config_path=editorials_config,
         editorials_db_path=editorials_db,
+        database_url=database_url,
+        unpooled_url=unpooled_url,
     )
     uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
 
@@ -150,12 +177,18 @@ def sources_check(
     db: Annotated[Path, typer.Option("--db", help="SQLite DB for HTTP validators")] = Path(
         "data/news.db"
     ),
+    use_sqlite: Annotated[
+        bool,
+        typer.Option("--sqlite", help="Force local SQLite even when DATABASE_URL is set"),
+    ] = False,
 ) -> None:
     """Dry-check live reachability and article extraction counts for every configured portal."""
+    load_project_env(config)
+    database_url, unpooled_url = _resolve_cli_db_urls(use_sqlite)
     cfg = load_config(config)
 
     async def _check() -> list[tuple[str, str, str, int, int, str]]:
-        with NewsStore(db) as store:
+        with NewsStore(db, database_url=database_url, unpooled_url=unpooled_url) as store:
             _, records = await ingest_all_sources(
                 cfg, store, run_id="dry-check", polite_delay_s=0.2, persist=False
             )
@@ -219,15 +252,6 @@ def _render_editorials_table(
     _CONSOLE.print(table)
 
 
-def _load_env_near(path: Path) -> None:
-    resolved = path.resolve()
-    for parent in (resolved.parent, resolved.parent.parent):
-        candidate = parent / ".env"
-        if candidate.is_file():
-            load_dotenv(dotenv_path=candidate, override=False)
-            return
-
-
 def _resolve_llm_cascade(
     sources_config: Path | None,
 ) -> tuple[str | None, list[str], int]:
@@ -257,13 +281,20 @@ def editorials_fetch(
         bool,
         typer.Option("--no-llm", help="Skip Gemini deep grading (use heuristic grades only)"),
     ] = False,
+    use_sqlite: Annotated[
+        bool,
+        typer.Option("--sqlite", help="Force local SQLite even when DATABASE_URL is set"),
+    ] = False,
 ) -> None:
-    """Fetch, extract, tag, grade, and persist full-text editorials into SQLite."""
-    _load_env_near(config)
+    """Fetch, extract, tag, grade, and persist full-text editorials into the database."""
+    load_project_env(config)
+    database_url, unpooled_url = _resolve_cli_db_urls(use_sqlite)
     cfg = load_editorials_config(config)
 
     async def _run():
-        with EditorialStore(db) as store:
+        with EditorialStore(
+            db, database_url=database_url, unpooled_url=unpooled_url
+        ) as store:
             records = await fetch_all_editorial_sources(cfg, store, persist=True)
             if not no_llm:
                 sibling_sources = sources_config or (config.parent / "sources.yaml")
@@ -305,10 +336,17 @@ def editorials_grade(
         int,
         typer.Option("--max-articles", help="Maximum editorials to deep-grade with AI"),
     ] = 120,
+    use_sqlite: Annotated[
+        bool,
+        typer.Option("--sqlite", help="Force local SQLite even when DATABASE_URL is set"),
+    ] = False,
 ) -> None:
     """Grade editorials for BCS priority (0-100), relevance, author voice, and depth."""
-    _load_env_near(db)
-    with EditorialStore(db) as store:
+    load_project_env(db)
+    database_url, unpooled_url = _resolve_cli_db_urls(use_sqlite)
+    with EditorialStore(
+        db, database_url=database_url, unpooled_url=unpooled_url
+    ) as store:
         backfilled = store.ensure_heuristic_grades()
         summary = None
         if not no_llm:
@@ -400,6 +438,258 @@ def editorials_check(
 
     records = asyncio.run(_check())
     _render_editorials_table("BCS Editorial Source Check", cfg.sources_by_id, records)
+
+
+def _require_postgres_urls() -> tuple[str, str]:
+    database_url, unpooled_url = resolve_database_urls()
+    if not database_url or not unpooled_url:
+        _CONSOLE.print(
+            "[red]DATABASE_URL / DATABASE_URL_UNPOOLED is not set in environment or .env.[/red]"
+        )
+        raise typer.Exit(code=1)
+    return (database_url, unpooled_url)
+
+
+@db_app.command("migrate")
+def db_migrate() -> None:
+    """Initialize all Neon Postgres tables & indexes over the direct connection."""
+    load_project_env()
+    database_url, unpooled_url = _require_postgres_urls()
+
+    with (
+        NewsStore(database_url=database_url, unpooled_url=unpooled_url) as news_store,
+        EditorialStore(database_url=database_url, unpooled_url=unpooled_url) as ed_store,
+    ):
+        news_ok = news_store.ping()
+        ed_ok = ed_store.ping()
+        if not (news_ok and ed_ok):
+            _CONSOLE.print("[red]Postgres health check failed after schema initialization.[/red]")
+            raise typer.Exit(code=1)
+
+    table = Table(title="Neon Postgres Schema & Row Counts")
+    table.add_column("Table")
+    table.add_column("Rows", justify="right")
+
+    table_names = [
+        "articles",
+        "embeddings",
+        "cluster_analyses",
+        "model_cooldowns",
+        "source_runs",
+        "editorial_articles",
+        "editorial_grades",
+        "editorial_annotations",
+        "editorial_runs",
+        "editorial_model_cooldowns",
+    ]
+    with psycopg.connect(unpooled_url, connect_timeout=15) as conn:
+        for name in table_names:
+            row = conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()
+            cnt = int(row[0]) if row else 0
+            table.add_row(name, str(cnt))
+
+    _CONSOLE.print("[green]Neon Postgres schema verified (pooled + direct healthy).[/green]")
+    _CONSOLE.print(table)
+
+
+def _copy_sqlite_table(
+    src_conn: sqlite3.Connection,
+    pg_conn: psycopg.Connection[Any],
+    *,
+    table_name: str,
+    columns: list[str],
+    conflict_cols: list[str],
+    byte_cols: set[str] | None = None,
+) -> tuple[int, int]:
+    """Copy all rows from a SQLite table into Postgres using ON CONFLICT DO NOTHING."""
+    col_list = ", ".join(columns)
+    exists = src_conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    if exists is None:
+        pg_row = pg_conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
+        return (0, int(pg_row[0]) if pg_row else 0)
+
+    src_rows = src_conn.execute(f"SELECT {col_list} FROM {table_name}").fetchall()
+    if not src_rows:
+        pg_row = pg_conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
+        return (0, int(pg_row[0]) if pg_row else 0)
+
+    placeholders = ", ".join("%s" for _ in columns)
+    conflict_target = ", ".join(conflict_cols)
+    insert_sql = (
+        f"INSERT INTO {table_name} ({col_list}) VALUES ({placeholders}) "
+        f"ON CONFLICT ({conflict_target}) DO NOTHING"
+    )
+    byte_set = byte_cols or set()
+
+    inserted = 0
+    batch_params = [
+        [
+            bytes(row[col]) if (col in byte_set and row[col] is not None) else row[col]
+            for col in columns
+        ]
+        for row in src_rows
+    ]
+    before_row = pg_conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
+    before_count = int(before_row[0]) if before_row else 0
+    with pg_conn.cursor() as cur:
+        cur.executemany(insert_sql, batch_params)
+
+    pg_row = pg_conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
+    after_count = int(pg_row[0]) if pg_row else 0
+    inserted = max(0, after_count - before_count)
+    return (inserted, after_count)
+
+
+@db_app.command("import-sqlite")
+def db_import_sqlite(
+    news_db: Annotated[Path, typer.Option("--news-db", help="Source SQLite news DB")] = Path(
+        "data/news.db"
+    ),
+    editorials_db: Annotated[
+        Path, typer.Option("--editorials-db", help="Source SQLite editorials DB")
+    ] = Path("data/editorials.db"),
+) -> None:
+    """Idempotently copy existing local SQLite news & editorial data into Neon Postgres."""
+    load_project_env(news_db)
+    database_url, unpooled_url = _require_postgres_urls()
+
+    with (
+        NewsStore(database_url=database_url, unpooled_url=unpooled_url),
+        EditorialStore(database_url=database_url, unpooled_url=unpooled_url),
+    ):
+        pass
+
+    results: list[tuple[str, int, int]] = []
+    with psycopg.connect(unpooled_url, connect_timeout=30) as pg_conn:
+        if news_db.is_file():
+            src_news = sqlite3.connect(news_db)
+            src_news.row_factory = sqlite3.Row
+            try:
+                news_specs: list[tuple[str, list[str], list[str], set[str] | None]] = [
+                    (
+                        "articles",
+                        [
+                            "id", "source_id", "org_group", "language", "url", "title",
+                            "snippet", "section", "homepage_rank", "published_at",
+                            "fetched_at", "last_seen_at",
+                        ],
+                        ["id"],
+                        None,
+                    ),
+                    (
+                        "embeddings",
+                        ["article_id", "model", "dims", "vector", "created_at"],
+                        ["article_id", "model"],
+                        {"vector"},
+                    ),
+                    (
+                        "cluster_analyses",
+                        ["cache_key", "model", "cluster_hash", "payload_json", "created_at"],
+                        ["cache_key"],
+                        None,
+                    ),
+                    (
+                        "model_cooldowns",
+                        ["model", "cooldown_until", "reason", "updated_at"],
+                        ["model"],
+                        None,
+                    ),
+                    (
+                        "source_runs",
+                        [
+                            "run_id", "source_id", "status", "articles_found", "new_articles",
+                            "etag", "last_modified", "latency_ms", "error_message", "checked_at",
+                        ],
+                        ["run_id", "source_id"],
+                        None,
+                    ),
+                ]
+                for table_name, cols, conflict_cols, byte_cols in news_specs:
+                    ins, total = _copy_sqlite_table(
+                        src_news,
+                        pg_conn,
+                        table_name=table_name,
+                        columns=cols,
+                        conflict_cols=conflict_cols,
+                        byte_cols=byte_cols,
+                    )
+                    results.append((table_name, ins, total))
+            finally:
+                src_news.close()
+
+        if editorials_db.is_file():
+            src_ed = sqlite3.connect(editorials_db)
+            src_ed.row_factory = sqlite3.Row
+            try:
+                ed_specs: list[tuple[str, list[str], list[str]]] = [
+                    (
+                        "editorial_articles",
+                        [
+                            "id", "source_id", "source_name", "scope", "language", "url",
+                            "title", "author", "published_at", "fetched_at", "word_count",
+                            "reading_time_min", "summary", "paragraphs_json", "themes_json",
+                            "is_manual", "is_read", "is_bookmarked",
+                        ],
+                        ["id"],
+                    ),
+                    (
+                        "editorial_grades",
+                        [
+                            "article_id", "total_score", "priority_tier", "relevance_score",
+                            "bd_relevance", "global_influence", "analytical_depth_score",
+                            "author_authority_score", "essay_craft_score", "author_type",
+                            "author_bio", "analytical_mode", "bcs_papers_json", "verdict",
+                            "grading_source", "grading_model", "graded_at",
+                        ],
+                        ["article_id"],
+                    ),
+                    (
+                        "editorial_annotations",
+                        [
+                            "id", "article_id", "paragraph_index", "start_offset", "end_offset",
+                            "quote_text", "note_type", "theme_id", "note_body",
+                            "created_at", "updated_at",
+                        ],
+                        ["id"],
+                    ),
+                    (
+                        "editorial_runs",
+                        [
+                            "run_id", "source_id", "status", "articles_found", "new_articles",
+                            "latency_ms", "error_message", "checked_at",
+                        ],
+                        ["run_id", "source_id"],
+                    ),
+                    (
+                        "editorial_model_cooldowns",
+                        ["model", "cooldown_until", "reason", "updated_at"],
+                        ["model"],
+                    ),
+                ]
+                for table_name, cols, conflict_cols in ed_specs:
+                    ins, total = _copy_sqlite_table(
+                        src_ed,
+                        pg_conn,
+                        table_name=table_name,
+                        columns=cols,
+                        conflict_cols=conflict_cols,
+                    )
+                    results.append((table_name, ins, total))
+            finally:
+                src_ed.close()
+
+        pg_conn.commit()
+
+    table = Table(title="SQLite -> Neon Postgres Import Summary")
+    table.add_column("Table")
+    table.add_column("Inserted", justify="right")
+    table.add_column("Total in Postgres", justify="right")
+    for table_name, ins, total in results:
+        table.add_row(table_name, str(ins), str(total))
+    _CONSOLE.print(table)
 
 
 if __name__ == "__main__":

@@ -12,9 +12,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
-from dotenv import load_dotenv
 
 from bdnews.config import AppConfig, load_config
+from bdnews.db import load_project_env
 from bdnews.ingest.fetcher import ingest_all_sources
 from bdnews.models import (
     DigestArticleItem,
@@ -208,11 +208,11 @@ async def run_pipeline_async(
     polite_delay_s: float = 0.4,
     retry_delays: tuple[float, ...] = (2.0, 5.0),
     now_utc: datetime | None = None,
+    database_url: str | None = None,
+    unpooled_url: str | None = None,
 ) -> DigestV1:
     """Execute the full BD News Lens pipeline asynchronously and export digest.json."""
-    env_file = config_path.resolve().parent.parent / ".env"
-    if env_file.is_file():
-        load_dotenv(dotenv_path=env_file, override=False)
+    load_project_env(config_path)
 
     config = load_config(config_path)
     effective_no_llm = no_llm or config.llm.no_llm
@@ -223,7 +223,7 @@ async def run_pipeline_async(
         if stage_callback is not None:
             stage_callback(stage, detail)
 
-    with NewsStore(db_path) as store:
+    with NewsStore(db_path, database_url=database_url, unpooled_url=unpooled_url) as store:
         _emit("ingesting", f"Syncing {len(config.sources)} portals")
         _, source_records = await ingest_all_sources(
             config=config,
@@ -318,6 +318,8 @@ def run_pipeline(
     polite_delay_s: float = 0.4,
     retry_delays: tuple[float, ...] = (2.0, 5.0),
     now_utc: datetime | None = None,
+    database_url: str | None = None,
+    unpooled_url: str | None = None,
 ) -> DigestV1:
     """Synchronous wrapper around run_pipeline_async for CLI and sync tests."""
     return asyncio.run(
@@ -332,5 +334,7 @@ def run_pipeline(
             polite_delay_s=polite_delay_s,
             retry_delays=retry_delays,
             now_utc=now_utc,
+            database_url=database_url,
+            unpooled_url=unpooled_url,
         )
     )

@@ -14,11 +14,20 @@
     createAnnotation,
     deleteAnnotation,
     deleteEditorial,
-    fetchEditorialsMeta,
-    getEditorial,
     updateAnnotation,
     updateEditorial,
   } from "../../lib/editorialApi";
+  import {
+    fetchMetaCached,
+    getCachedArticle,
+    getCachedMeta,
+    getEditorialCached,
+    invalidateNotebookCaches,
+    patchCachedArticleSummary,
+    reanchorAnnotationsLocally,
+    removeCachedArticleEverywhere,
+    setCachedArticle,
+  } from "../../lib/editorialCache";
   import {
     ANALYTICAL_MODE_META,
     AUTHOR_TYPE_META,
@@ -106,6 +115,8 @@
   let editTextareaEl: HTMLTextAreaElement | undefined = $state();
   let confirmingDeleteArticle = $state(false);
   let busyToolbar = $state(false);
+  let pendingSyncCount = $state(0);
+  let justSynced = $state(false);
 
   let activeAnnotationId: string | null = $state(null);
   let pulsingAnnotationId: string | null = $state(null);
@@ -116,10 +127,39 @@
 
   let readerCanvasEl: HTMLElement | undefined = $state();
   let pulseTimer: ReturnType<typeof setTimeout> | null = null;
+  let syncSavedTimer: ReturnType<typeof setTimeout> | null = null;
   let selectionTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let justHandledSelection = false;
   let loadSeq = 0;
+  let readRev = 0;
+  let bookmarkRev = 0;
+  let themesRev = 0;
+
+  const pendingCreates = new Map<string, Promise<EditorialAnnotation>>();
+  const tempToRealId = new Map<string, string>();
+  const cancelledTempIds = new Set<string>();
+  const pendingTempEdits = new Map<string, UpdateAnnotationInput>();
+
+  function beginSync() {
+    if (syncSavedTimer !== null) {
+      clearTimeout(syncSavedTimer);
+      syncSavedTimer = null;
+    }
+    justSynced = false;
+    pendingSyncCount += 1;
+  }
+
+  function endSync() {
+    pendingSyncCount = Math.max(0, pendingSyncCount - 1);
+    if (pendingSyncCount === 0) {
+      justSynced = true;
+      if (syncSavedTimer !== null) clearTimeout(syncSavedTimer);
+      syncSavedTimer = setTimeout(() => {
+        justSynced = false;
+      }, 1500);
+    }
+  }
 
   let themeMap = $derived(new Map(themes.map((t) => [t.id, t])));
 
@@ -174,9 +214,31 @@
     }
   }
 
+  async function restoreOrFocusAfterLoad(id: string) {
+    if (focusAnnotationId) {
+      await focusAndScrollToAnnotation(focusAnnotationId);
+    } else {
+      activeAnnotationId = null;
+      await tick();
+      try {
+        const savedScroll = sessionStorage.getItem(`bdnews-reader-scroll:${id}`);
+        if (savedScroll && typeof window.scrollTo === "function") {
+          const y = Number(savedScroll);
+          if (Number.isFinite(y) && y > 0) {
+            window.scrollTo({ top: y });
+          }
+        }
+      } catch {
+        // Ignore storage errors.
+      }
+    }
+  }
+
   async function loadReaderData(id: string) {
     const seq = ++loadSeq;
-    loading = true;
+    const cached = getCachedArticle(id);
+    const cachedMeta = getCachedMeta();
+
     error = null;
     actionError = null;
     draft = null;
@@ -184,33 +246,44 @@
     editingThemes = false;
     editingMarkdown = false;
 
+    if (cachedMeta) {
+      themes = cachedMeta.themes;
+    } else {
+      void fetchMetaCached()
+        .then((meta) => {
+          if (seq === loadSeq) {
+            themes = meta.themes;
+          }
+        })
+        .catch(() => {
+          // Non-fatal: themes editor will stay hidden if meta fails.
+        });
+    }
+
+    if (cached) {
+      article = cached;
+      loading = false;
+      void restoreOrFocusAfterLoad(id);
+
+      // Silently revalidate in background without clobbering active local edits.
+      void getEditorialCached(id)
+        .then((fresh) => {
+          if (seq !== loadSeq || editingMarkdown || pendingSyncCount > 0) return;
+          article = fresh;
+        })
+        .catch(() => {
+          // Keep cached copy if background refresh fails.
+        });
+      return;
+    }
+
+    loading = true;
     try {
-      const [detail, meta] = await Promise.all([
-        getEditorial(id),
-        fetchEditorialsMeta().catch(() => null),
-      ]);
+      const detail = await getEditorialCached(id);
       if (seq !== loadSeq) return;
       article = detail;
-      themes = meta?.themes ?? [];
       loading = false;
-
-      if (focusAnnotationId) {
-        await focusAndScrollToAnnotation(focusAnnotationId);
-      } else {
-        activeAnnotationId = null;
-        await tick();
-        try {
-          const savedScroll = sessionStorage.getItem(`bdnews-reader-scroll:${id}`);
-          if (savedScroll && typeof window.scrollTo === "function") {
-            const y = Number(savedScroll);
-            if (Number.isFinite(y) && y > 0) {
-              window.scrollTo({ top: y });
-            }
-          }
-        } catch {
-          // Ignore storage errors.
-        }
-      }
+      await restoreOrFocusAfterLoad(id);
     } catch (err) {
       if (seq !== loadSeq) return;
       error = err instanceof Error ? err.message : "Failed to load editorial";
@@ -244,15 +317,24 @@
         }
       }, 150);
     };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (pendingSyncCount > 0) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
     window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
       window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("beforeunload", onBeforeUnload);
     };
   });
 
   onDestroy(() => {
     clearPulseTimer();
     clearSelectionTimer();
+    if (syncSavedTimer !== null) clearTimeout(syncSavedTimer);
     if (scrollSaveTimer !== null) clearTimeout(scrollSaveTimer);
   });
 
@@ -284,57 +366,119 @@
     }
   }
 
-  async function toggleRead() {
-    if (!article || busyToolbar) return;
-    busyToolbar = true;
+  function toggleRead() {
+    if (!article) return;
+    const targetId = article.id;
+    const prevRead = article.is_read;
+    const nextRead = !prevRead;
+    const rev = ++readRev;
     actionError = null;
-    try {
-      const updated = await updateEditorial(article.id, { is_read: !article.is_read });
-      article = updated;
-    } catch (err) {
-      actionError = err instanceof Error ? err.message : "Failed to update read status";
-    } finally {
-      busyToolbar = false;
-    }
+
+    article = { ...article, is_read: nextRead };
+    setCachedArticle(article);
+    patchCachedArticleSummary(targetId, { is_read: nextRead });
+    beginSync();
+
+    void updateEditorial(targetId, { is_read: nextRead })
+      .then((updated) => {
+        if (article && article.id === targetId && rev === readRev) {
+          article = { ...article, is_read: updated.is_read };
+          setCachedArticle(article);
+        }
+        patchCachedArticleSummary(targetId, { is_read: updated.is_read });
+      })
+      .catch((err) => {
+        if (article && article.id === targetId && rev === readRev) {
+          article = { ...article, is_read: prevRead };
+          setCachedArticle(article);
+        }
+        patchCachedArticleSummary(targetId, { is_read: prevRead });
+        actionError = err instanceof Error ? err.message : "Failed to update read status";
+      })
+      .finally(() => {
+        endSync();
+      });
   }
 
-  async function toggleBookmark() {
-    if (!article || busyToolbar) return;
-    busyToolbar = true;
+  function toggleBookmark() {
+    if (!article) return;
+    const targetId = article.id;
+    const prevBookmarked = article.is_bookmarked;
+    const nextBookmarked = !prevBookmarked;
+    const rev = ++bookmarkRev;
     actionError = null;
-    try {
-      const updated = await updateEditorial(article.id, { is_bookmarked: !article.is_bookmarked });
-      article = updated;
-    } catch (err) {
-      actionError = err instanceof Error ? err.message : "Failed to update bookmark";
-    } finally {
-      busyToolbar = false;
-    }
+
+    article = { ...article, is_bookmarked: nextBookmarked };
+    setCachedArticle(article);
+    patchCachedArticleSummary(targetId, { is_bookmarked: nextBookmarked });
+    beginSync();
+
+    void updateEditorial(targetId, { is_bookmarked: nextBookmarked })
+      .then((updated) => {
+        if (article && article.id === targetId && rev === bookmarkRev) {
+          article = { ...article, is_bookmarked: updated.is_bookmarked };
+          setCachedArticle(article);
+        }
+        patchCachedArticleSummary(targetId, { is_bookmarked: updated.is_bookmarked });
+      })
+      .catch((err) => {
+        if (article && article.id === targetId && rev === bookmarkRev) {
+          article = { ...article, is_bookmarked: prevBookmarked };
+          setCachedArticle(article);
+        }
+        patchCachedArticleSummary(targetId, { is_bookmarked: prevBookmarked });
+        actionError = err instanceof Error ? err.message : "Failed to update bookmark";
+      })
+      .finally(() => {
+        endSync();
+      });
   }
 
-  async function toggleArticleTheme(themeId: string) {
-    if (!article || busyToolbar) return;
-    const nextThemes = article.themes.includes(themeId)
-      ? article.themes.filter((t) => t !== themeId)
-      : [...article.themes, themeId];
-    busyToolbar = true;
+  function toggleArticleTheme(themeId: string) {
+    if (!article) return;
+    const targetId = article.id;
+    const prevThemes = article.themes;
+    const nextThemes = prevThemes.includes(themeId)
+      ? prevThemes.filter((t) => t !== themeId)
+      : [...prevThemes, themeId];
+    const rev = ++themesRev;
     actionError = null;
-    try {
-      const updated = await updateEditorial(article.id, { themes: nextThemes });
-      article = updated;
-    } catch (err) {
-      actionError = err instanceof Error ? err.message : "Failed to update themes";
-    } finally {
-      busyToolbar = false;
-    }
+
+    article = { ...article, themes: nextThemes };
+    setCachedArticle(article);
+    patchCachedArticleSummary(targetId, { themes: nextThemes });
+    beginSync();
+
+    void updateEditorial(targetId, { themes: nextThemes })
+      .then((updated) => {
+        if (article && article.id === targetId && rev === themesRev) {
+          article = { ...article, themes: updated.themes };
+          setCachedArticle(article);
+        }
+        patchCachedArticleSummary(targetId, { themes: updated.themes });
+      })
+      .catch((err) => {
+        if (article && article.id === targetId && rev === themesRev) {
+          article = { ...article, themes: prevThemes };
+          setCachedArticle(article);
+        }
+        patchCachedArticleSummary(targetId, { themes: prevThemes });
+        actionError = err instanceof Error ? err.message : "Failed to update themes";
+      })
+      .finally(() => {
+        endSync();
+      });
   }
 
   async function handleConfirmDeleteArticle() {
     if (!article || busyToolbar) return;
+    const targetId = article.id;
     busyToolbar = true;
     actionError = null;
     try {
-      await deleteEditorial(article.id);
+      await deleteEditorial(targetId);
+      removeCachedArticleEverywhere(targetId);
+      invalidateNotebookCaches();
       if (onDeleted) {
         onDeleted();
       } else {
@@ -619,7 +763,7 @@
       .map((b) => segmentFormattedParagraph(b, []))
   );
 
-  async function handleSaveMarkdown(e: SubmitEvent) {
+  function handleSaveMarkdown(e: SubmitEvent) {
     e.preventDefault();
     if (!article || savingMarkdown) return;
     const nextTitle = editTitle.trim();
@@ -628,20 +772,104 @@
       actionError = "Title and body cannot be empty.";
       return;
     }
-    savingMarkdown = true;
-    actionError = null;
-    try {
-      const updated = await updateEditorial(article.id, {
-        title: nextTitle,
-        body_markdown: nextBody,
-      });
-      article = updated;
-      editingMarkdown = false;
-    } catch (err) {
-      actionError = err instanceof Error ? err.message : "Failed to save edited article";
-    } finally {
-      savingMarkdown = false;
+
+    const nextParagraphs = nextBody
+      .split(/\n\s*\n/)
+      .map((block) => block.trim())
+      .filter(Boolean);
+    if (nextParagraphs.length === 0) {
+      actionError = "Body cannot be empty.";
+      return;
     }
+
+    const prevArticle = article;
+    const targetId = article.id;
+    const plainParagraphs = nextParagraphs.map((p) => parseMarkdownBlock(p).plainText);
+    const wordCount = plainParagraphs.reduce(
+      (sum, p) => sum + p.split(/\s+/).filter(Boolean).length,
+      0
+    );
+    const readingTimeMin = Math.max(1, Math.round(wordCount / 220));
+    const joinedPreview = plainParagraphs.slice(0, 2).join(" ").trim();
+    const nextSummary =
+      joinedPreview.length > 260 ? `${joinedPreview.slice(0, 257).trimEnd()}...` : joinedPreview;
+    const reanchoredAnns = reanchorAnnotationsLocally(prevArticle.annotations, nextParagraphs);
+
+    article = {
+      ...prevArticle,
+      title: nextTitle,
+      paragraphs: nextParagraphs,
+      word_count: wordCount,
+      reading_time_min: readingTimeMin,
+      summary: nextSummary,
+      annotations: reanchoredAnns,
+      annotation_count: reanchoredAnns.length,
+    };
+    setCachedArticle(article);
+    patchCachedArticleSummary(targetId, {
+      title: nextTitle,
+      word_count: wordCount,
+      reading_time_min: readingTimeMin,
+      summary: nextSummary,
+      annotation_count: reanchoredAnns.length,
+    });
+    invalidateNotebookCaches();
+    editingMarkdown = false;
+    actionError = null;
+    beginSync();
+
+    void updateEditorial(targetId, {
+      title: nextTitle,
+      body_markdown: nextBody,
+    })
+      .then((updated) => {
+        if (article && article.id === targetId) {
+          const prevIds = new Set(prevArticle.annotations.map((a) => a.id));
+          const extraAnns = article.annotations.filter(
+            (a) => !prevIds.has(a.id) && !updated.annotations.some((u) => u.id === a.id)
+          );
+          const mergedAnns = [...updated.annotations, ...extraAnns];
+          article = {
+            ...updated,
+            annotations: mergedAnns,
+            annotation_count: mergedAnns.length,
+          };
+          setCachedArticle(article);
+          patchCachedArticleSummary(targetId, {
+            title: updated.title,
+            word_count: updated.word_count,
+            reading_time_min: updated.reading_time_min,
+            summary: updated.summary,
+            annotation_count: mergedAnns.length,
+          });
+        } else {
+          setCachedArticle(updated);
+          patchCachedArticleSummary(targetId, {
+            title: updated.title,
+            word_count: updated.word_count,
+            reading_time_min: updated.reading_time_min,
+            summary: updated.summary,
+            annotation_count: updated.annotation_count,
+          });
+        }
+      })
+      .catch((err) => {
+        if (article && article.id === targetId) {
+          article = prevArticle;
+        }
+        setCachedArticle(prevArticle);
+        patchCachedArticleSummary(targetId, {
+          title: prevArticle.title,
+          word_count: prevArticle.word_count,
+          reading_time_min: prevArticle.reading_time_min,
+          summary: prevArticle.summary,
+          annotation_count: prevArticle.annotations.length,
+        });
+        actionError = err instanceof Error ? err.message : "Failed to save edited article";
+      })
+      .finally(() => {
+        endSync();
+      });
   }
 
   function handleSwitchScope(nextScope: "word" | "sentence") {
@@ -663,62 +891,295 @@
     };
   }
 
-  async function handleSavePopover(payload: {
+  function handleSavePopover(payload: {
     note_type: NoteType;
     theme_id: string | null;
     note_body: string;
   }) {
-    if (!article || !draft || savingAnnotation) return;
-    savingAnnotation = true;
-    popoverError = null;
-    try {
-      const created = await createAnnotation({
-        article_id: article.id,
-        paragraph_index: draft.paragraphIndex,
-        start_offset: draft.startOffset,
-        end_offset: draft.endOffset,
-        quote_text: draft.quoteText,
-        note_type: payload.note_type,
-        theme_id: payload.theme_id,
-        note_body: payload.note_body,
-      });
-      const nextAnnotations = [...article.annotations, created];
-      article = {
-        ...article,
-        annotations: nextAnnotations,
-        annotation_count: nextAnnotations.length,
-      };
-      activeAnnotationId = created.id;
-      draft = null;
-      window.getSelection()?.removeAllRanges?.();
-    } catch (err) {
-      popoverError = err instanceof Error ? err.message : "Failed to save annotation";
-    } finally {
-      savingAnnotation = false;
-    }
-  }
+    if (!article || !draft) return;
+    const targetArticleId = article.id;
+    const tempId = `temp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const nowIso = new Date().toISOString();
+    const createInput = {
+      article_id: targetArticleId,
+      paragraph_index: draft.paragraphIndex,
+      start_offset: draft.startOffset,
+      end_offset: draft.endOffset,
+      quote_text: draft.quoteText,
+      note_type: payload.note_type,
+      theme_id: payload.theme_id,
+      note_body: payload.note_body,
+    };
+    const optimisticAnn: EditorialAnnotation = {
+      id: tempId,
+      article_id: targetArticleId,
+      paragraph_index: createInput.paragraph_index,
+      start_offset: createInput.start_offset,
+      end_offset: createInput.end_offset,
+      quote_text: createInput.quote_text,
+      note_type: createInput.note_type,
+      theme_id: createInput.theme_id ?? null,
+      note_body: createInput.note_body,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
 
-  async function handleUpdateAnnotation(id: string, input: UpdateAnnotationInput) {
-    if (!article) return;
-    const updated = await updateAnnotation(id, input);
+    const nextAnnotations = [...article.annotations, optimisticAnn];
     article = {
       ...article,
-      annotations: article.annotations.map((item) => (item.id === id ? updated : item)),
+      annotations: nextAnnotations,
+      annotation_count: nextAnnotations.length,
     };
+    setCachedArticle(article);
+    patchCachedArticleSummary(targetArticleId, { annotation_count: nextAnnotations.length });
+    invalidateNotebookCaches();
+
+    activeAnnotationId = tempId;
+    popoverError = null;
+    actionError = null;
+    draft = null;
+    window.getSelection()?.removeAllRanges?.();
+
+    beginSync();
+    const req = createAnnotation(createInput);
+    pendingCreates.set(tempId, req);
+
+    void req
+      .then((created) => {
+        pendingCreates.delete(tempId);
+        if (cancelledTempIds.has(tempId)) {
+          cancelledTempIds.delete(tempId);
+          pendingTempEdits.delete(tempId);
+          beginSync();
+          void deleteAnnotation(created.id)
+            .catch(() => {})
+            .finally(() => {
+              endSync();
+            });
+          return;
+        }
+
+        tempToRealId.set(tempId, created.id);
+        const queuedEdit = pendingTempEdits.get(tempId);
+        if (queuedEdit) {
+          pendingTempEdits.delete(tempId);
+        }
+
+        const reconciled: EditorialAnnotation = queuedEdit
+          ? {
+              ...created,
+              note_type: queuedEdit.note_type ?? created.note_type,
+              theme_id:
+                queuedEdit.theme_id !== undefined ? queuedEdit.theme_id : created.theme_id,
+              note_body: queuedEdit.note_body ?? created.note_body,
+            }
+          : created;
+
+        if (article && article.id === targetArticleId) {
+          const updatedAnns = article.annotations.map((item) =>
+            item.id === tempId ? reconciled : item
+          );
+          article = {
+            ...article,
+            annotations: updatedAnns,
+            annotation_count: updatedAnns.length,
+          };
+          setCachedArticle(article);
+        } else {
+          const cached = getCachedArticle(targetArticleId);
+          if (cached) {
+            const updatedAnns = cached.annotations.map((item) =>
+              item.id === tempId ? reconciled : item
+            );
+            setCachedArticle({
+              ...cached,
+              annotations: updatedAnns,
+              annotation_count: updatedAnns.length,
+            });
+          }
+        }
+        if (activeAnnotationId === tempId) {
+          activeAnnotationId = created.id;
+        }
+        invalidateNotebookCaches();
+
+        if (queuedEdit) {
+          beginSync();
+          void updateAnnotation(created.id, queuedEdit)
+            .then((finalAnn) => {
+              if (article && article.id === targetArticleId) {
+                article = {
+                  ...article,
+                  annotations: article.annotations.map((item) =>
+                    item.id === created.id ? finalAnn : item
+                  ),
+                };
+                setCachedArticle(article);
+              }
+              invalidateNotebookCaches();
+            })
+            .catch((err) => {
+              actionError = err instanceof Error ? err.message : "Failed to update highlight";
+            })
+            .finally(() => {
+              endSync();
+            });
+        }
+      })
+      .catch((err) => {
+        pendingCreates.delete(tempId);
+        cancelledTempIds.delete(tempId);
+        pendingTempEdits.delete(tempId);
+        if (article && article.id === targetArticleId) {
+          const filtered = article.annotations.filter((item) => item.id !== tempId);
+          article = {
+            ...article,
+            annotations: filtered,
+            annotation_count: filtered.length,
+          };
+          setCachedArticle(article);
+          patchCachedArticleSummary(targetArticleId, { annotation_count: filtered.length });
+        } else {
+          const cached = getCachedArticle(targetArticleId);
+          if (cached) {
+            const filtered = cached.annotations.filter((item) => item.id !== tempId);
+            setCachedArticle({
+              ...cached,
+              annotations: filtered,
+              annotation_count: filtered.length,
+            });
+            patchCachedArticleSummary(targetArticleId, { annotation_count: filtered.length });
+          }
+        }
+        if (activeAnnotationId === tempId) {
+          activeAnnotationId = null;
+        }
+        actionError =
+          err instanceof Error
+            ? `Could not save highlight: ${err.message}`
+            : "Could not save highlight";
+      })
+      .finally(() => {
+        endSync();
+      });
   }
 
-  async function handleDeleteAnnotation(id: string) {
+  function handleUpdateAnnotation(id: string, input: UpdateAnnotationInput) {
     if (!article) return;
-    await deleteAnnotation(id);
+    const targetArticleId = article.id;
+    const snapshot = article.annotations.find((item) => item.id === id);
+    if (!snapshot) return;
+
+    const optimistic: EditorialAnnotation = {
+      ...snapshot,
+      note_type: input.note_type ?? snapshot.note_type,
+      theme_id: input.theme_id !== undefined ? input.theme_id : snapshot.theme_id,
+      note_body: input.note_body ?? snapshot.note_body,
+      updated_at: new Date().toISOString(),
+    };
+    article = {
+      ...article,
+      annotations: article.annotations.map((item) => (item.id === id ? optimistic : item)),
+    };
+    setCachedArticle(article);
+    invalidateNotebookCaches();
+    actionError = null;
+
+    if (pendingCreates.has(id)) {
+      pendingTempEdits.set(id, { ...(pendingTempEdits.get(id) ?? {}), ...input });
+      return;
+    }
+
+    const realId = tempToRealId.get(id) ?? id;
+    beginSync();
+    void updateAnnotation(realId, input)
+      .then((updated) => {
+        if (article && article.id === targetArticleId) {
+          article = {
+            ...article,
+            annotations: article.annotations.map((item) =>
+              item.id === id || item.id === realId ? updated : item
+            ),
+          };
+          setCachedArticle(article);
+        }
+        invalidateNotebookCaches();
+      })
+      .catch((err) => {
+        if (article && article.id === targetArticleId) {
+          article = {
+            ...article,
+            annotations: article.annotations.map((item) =>
+              item.id === id || item.id === realId ? snapshot : item
+            ),
+          };
+          setCachedArticle(article);
+        }
+        actionError =
+          err instanceof Error
+            ? `Could not update highlight: ${err.message}`
+            : "Could not update highlight";
+      })
+      .finally(() => {
+        endSync();
+      });
+  }
+
+  function handleDeleteAnnotation(id: string) {
+    if (!article) return;
+    const targetArticleId = article.id;
+    const snapshot = article.annotations.find((item) => item.id === id);
+    if (!snapshot) return;
+    const wasActive = activeAnnotationId === id;
+
     const nextAnnotations = article.annotations.filter((item) => item.id !== id);
     article = {
       ...article,
       annotations: nextAnnotations,
       annotation_count: nextAnnotations.length,
     };
-    if (activeAnnotationId === id) {
+    setCachedArticle(article);
+    patchCachedArticleSummary(targetArticleId, { annotation_count: nextAnnotations.length });
+    invalidateNotebookCaches();
+    if (wasActive) {
       activeAnnotationId = null;
     }
+    actionError = null;
+
+    if (pendingCreates.has(id)) {
+      cancelledTempIds.add(id);
+      pendingTempEdits.delete(id);
+      return;
+    }
+
+    const realId = tempToRealId.get(id) ?? id;
+    beginSync();
+    void deleteAnnotation(realId)
+      .then(() => {
+        invalidateNotebookCaches();
+      })
+      .catch((err) => {
+        if (article && article.id === targetArticleId) {
+          const restored = [...article.annotations, snapshot];
+          article = {
+            ...article,
+            annotations: restored,
+            annotation_count: restored.length,
+          };
+          setCachedArticle(article);
+          patchCachedArticleSummary(targetArticleId, { annotation_count: restored.length });
+          if (wasActive) {
+            activeAnnotationId = snapshot.id;
+          }
+        }
+        actionError =
+          err instanceof Error
+            ? `Could not delete highlight: ${err.message}`
+            : "Could not delete highlight";
+      })
+      .finally(() => {
+        endSync();
+      });
   }
 
   function tierCssClass(tier: PriorityTier): string {
@@ -794,6 +1255,12 @@
       </div>
 
       <div class="toolbar-right">
+        {#if pendingSyncCount > 0}
+          <span class="sync-pill syncing" aria-live="polite">Syncing…</span>
+        {:else if justSynced}
+          <span class="sync-pill synced" aria-live="polite">✓ Saved</span>
+        {/if}
+
         <div class="font-controls" role="group" aria-label="Reading font style and size">
           <button
             type="button"
@@ -1327,6 +1794,28 @@
     font-size: 0.8rem;
     font-weight: 600;
     color: var(--crimson);
+  }
+
+  .sync-pill {
+    font-size: 0.74rem;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-muted);
+    color: var(--muted);
+  }
+
+  .sync-pill.syncing {
+    color: var(--brand);
+    border-color: var(--brand);
+    background: var(--brand-soft);
+  }
+
+  .sync-pill.synced {
+    color: var(--emerald);
+    border-color: var(--emerald);
+    background: var(--emerald-soft);
   }
 
   .theme-editor-bar {

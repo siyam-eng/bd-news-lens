@@ -8,6 +8,17 @@
     updateEditorial,
   } from "../../lib/editorialApi";
   import {
+    fetchMetaCached,
+    getCachedFeed,
+    getCachedMeta,
+    invalidateFeedCaches,
+    patchCachedArticleSummary,
+    prefetchArticle,
+    setCachedArticle,
+    setCachedFeed,
+    setCachedMeta,
+  } from "../../lib/editorialCache";
+  import {
     ANALYTICAL_MODE_META,
     ANALYTICAL_MODE_ORDER,
     AUTHOR_TYPE_META,
@@ -42,11 +53,12 @@
   let articles: EditorialArticleSummary[] = $state([]);
   let total = $state(0);
   let loading = $state(true);
+  let refreshingList = $state(false);
   let loadingMore = $state(false);
   let error: string | null = $state(null);
   let refreshError: string | null = $state(null);
   let importModalOpen = $state(false);
-  let busyBookmarkIds: Set<string> = $state(new Set());
+  const bookmarkRevs = new Map<string, number>();
 
   const FILTERS_STORAGE_KEY = "bdnews-editorial-filters";
 
@@ -195,11 +207,38 @@
     };
   }
 
+  function buildFeedCacheKey(): string {
+    return JSON.stringify({
+      scope,
+      theme,
+      sourceId,
+      statusFilter,
+      priority,
+      authorType,
+      analyticalMode,
+      bcsPaper,
+      sort,
+      q: searchQuery.trim(),
+    });
+  }
+
   async function loadArticles(reset = true) {
     const seq = ++requestSeq;
+    const cacheKey = buildFeedCacheKey();
+
     if (reset) {
-      loading = true;
       error = null;
+      const cached = getCachedFeed(cacheKey);
+      if (cached) {
+        articles = cached.articles;
+        total = cached.total;
+        loading = false;
+        refreshingList = true;
+      } else if (articles.length > 0) {
+        refreshingList = true;
+      } else {
+        loading = true;
+      }
     } else {
       loadingMore = true;
     }
@@ -209,13 +248,16 @@
       const resp = await listEditorials(buildParams(offset));
       if (destroyed || seq !== requestSeq) return;
       total = resp.total;
-      articles = reset ? resp.articles : [...articles, ...resp.articles];
+      const nextArticles = reset ? resp.articles : [...articles, ...resp.articles];
+      articles = nextArticles;
+      setCachedFeed(cacheKey, { total: resp.total, articles: nextArticles });
     } catch (err) {
       if (destroyed || seq !== requestSeq) return;
       error = err instanceof Error ? err.message : "Failed to load editorials";
     } finally {
       if (!destroyed && seq === requestSeq) {
         loading = false;
+        refreshingList = false;
         loadingMore = false;
       }
     }
@@ -241,6 +283,7 @@
       const nextMeta = await fetchEditorialsMeta();
       if (destroyed) return;
       meta = nextMeta;
+      setCachedMeta(nextMeta);
       if (nextMeta.refreshing || nextMeta.grading) {
         schedulePoll();
       } else {
@@ -248,6 +291,7 @@
         if (nextMeta.last_error || nextMeta.last_grade_error) {
           refreshError = nextMeta.last_error || nextMeta.last_grade_error || null;
         }
+        invalidateFeedCaches();
         await loadArticles(true);
       }
     } catch (err) {
@@ -287,25 +331,42 @@
     }
   }
 
-  async function toggleBookmark(article: EditorialArticleSummary) {
-    if (busyBookmarkIds.has(article.id)) return;
-    busyBookmarkIds = new Set([...busyBookmarkIds, article.id]);
-    try {
-      const updated = await updateEditorial(article.id, {
-        is_bookmarked: !article.is_bookmarked,
+  function toggleBookmark(article: EditorialArticleSummary) {
+    const targetId = article.id;
+    const prevBookmarked = article.is_bookmarked;
+    const nextBookmarked = !prevBookmarked;
+    const nextRev = (bookmarkRevs.get(targetId) ?? 0) + 1;
+    bookmarkRevs.set(targetId, nextRev);
+    error = null;
+
+    articles = articles.map((item) =>
+      item.id === targetId ? { ...item, is_bookmarked: nextBookmarked } : item
+    );
+    patchCachedArticleSummary(targetId, { is_bookmarked: nextBookmarked });
+
+    void updateEditorial(targetId, {
+      is_bookmarked: nextBookmarked,
+    })
+      .then((updated) => {
+        if (bookmarkRevs.get(targetId) !== nextRev) return;
+        articles = articles.map((item) =>
+          item.id === targetId
+            ? { ...item, is_bookmarked: updated.is_bookmarked, is_read: updated.is_read }
+            : item
+        );
+        patchCachedArticleSummary(targetId, {
+          is_bookmarked: updated.is_bookmarked,
+          is_read: updated.is_read,
+        });
+      })
+      .catch((err) => {
+        if (bookmarkRevs.get(targetId) !== nextRev) return;
+        articles = articles.map((item) =>
+          item.id === targetId ? { ...item, is_bookmarked: prevBookmarked } : item
+        );
+        patchCachedArticleSummary(targetId, { is_bookmarked: prevBookmarked });
+        error = err instanceof Error ? err.message : "Failed to update bookmark";
       });
-      articles = articles.map((item) =>
-        item.id === article.id
-          ? { ...item, is_bookmarked: updated.is_bookmarked, is_read: updated.is_read }
-          : item
-      );
-    } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to update bookmark";
-    } finally {
-      const next = new Set(busyBookmarkIds);
-      next.delete(article.id);
-      busyBookmarkIds = next;
-    }
   }
 
   function applyFilterChange() {
@@ -370,10 +431,14 @@
   }
 
   onMount(() => {
+    const existingMeta = getCachedMeta();
+    if (existingMeta) {
+      meta = existingMeta;
+    }
     void (async () => {
       try {
         const [loadedMeta] = await Promise.all([
-          fetchEditorialsMeta(),
+          fetchMetaCached(),
           loadArticles(true),
         ]);
         if (destroyed) return;
@@ -753,7 +818,7 @@
     <p class="error-banner" role="alert">{error}</p>
   {/if}
 
-  {#if loading}
+  {#if loading && articles.length === 0}
     <div class="state-card">Loading editorials...</div>
   {:else if articles.length === 0}
     <div class="state-card">
@@ -782,11 +847,15 @@
       {/if}
     </div>
   {:else}
-    <div class="cards-list">
+    <div class="cards-list" class:updating={refreshingList}>
       {#each articles as article (article.id)}
-        {@const busyBookmark = busyBookmarkIds.has(article.id)}
         {@const g = article.grade ?? null}
-        <article class="editorial-card" class:is-read={article.is_read}>
+        <article
+          class="editorial-card"
+          class:is-read={article.is_read}
+          onmouseenter={() => prefetchArticle(article.id)}
+          onfocusin={() => prefetchArticle(article.id)}
+        >
           <div class="card-meta">
             {#if g}
               <span
@@ -905,7 +974,6 @@
                 class:bookmarked={article.is_bookmarked}
                 aria-pressed={article.is_bookmarked}
                 aria-label={article.is_bookmarked ? "Remove from Read Later" : "Save for Read Later"}
-                disabled={busyBookmark}
                 onclick={() => toggleBookmark(article)}
               >
                 {article.is_bookmarked ? "★ Saved for Later" : "☆ Read Later"}
@@ -943,6 +1011,8 @@
     onClose={() => (importModalOpen = false)}
     onSaved={(saved) => {
       importModalOpen = false;
+      setCachedArticle(saved);
+      invalidateFeedCaches();
       onSelectArticle(saved.id);
     }}
   />
@@ -1240,6 +1310,11 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+    transition: opacity 120ms ease;
+  }
+
+  .cards-list.updating {
+    opacity: 0.65;
   }
 
   .editorial-card {

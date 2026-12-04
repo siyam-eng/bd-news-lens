@@ -24,3 +24,5 @@ web/public/data/archive/
 
 # OS
 .DS_Store
+.neon
+node_modules/

@@ -1,0 +1,11 @@
+{
+  "scripts": {
+    "build": "npm --prefix web run build",
+    "check": "npm --prefix web run check",
+    "test": "npm --prefix web test"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.17",
+    "@neon/env": "^2.1.20"
+  }
+}
