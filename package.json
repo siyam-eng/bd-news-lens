@@ -1,8 +1,12 @@
 {
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "build": "npm --prefix web run build",
     "check": "npm --prefix web run check",
-    "test": "npm --prefix web test"
+    "test": "npm --prefix web test",
+    "heroku-postbuild": "npm --prefix web ci --include=dev && npm --prefix web run build && rm -rf web/node_modules"
   },
   "dependencies": {
     "@neon/config": "^1.14.17",

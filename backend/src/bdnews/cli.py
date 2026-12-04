@@ -451,10 +451,27 @@ def _require_postgres_urls() -> tuple[str, str]:
 
 
 @db_app.command("migrate")
-def db_migrate() -> None:
+def db_migrate(
+    if_configured: Annotated[
+        bool,
+        typer.Option(
+            "--if-configured",
+            help="Exit 0 without error when DATABASE_URL is not set",
+        ),
+    ] = False,
+) -> None:
     """Initialize all Neon Postgres tables & indexes over the direct connection."""
     load_project_env()
-    database_url, unpooled_url = _require_postgres_urls()
+    if if_configured:
+        database_url, unpooled_url = resolve_database_urls()
+        if not database_url or not unpooled_url:
+            _CONSOLE.print(
+                "[dim]DATABASE_URL is not set; skipping Postgres migration "
+                "(SQLite fallback active).[/dim]"
+            )
+            return
+    else:
+        database_url, unpooled_url = _require_postgres_urls()
 
     with (
         NewsStore(database_url=database_url, unpooled_url=unpooled_url) as news_store,

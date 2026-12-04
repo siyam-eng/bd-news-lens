@@ -1,0 +1,48 @@
+{
+  "name": "BD News Lens",
+  "description": "Bilingual Bangladesh multi-perspective news aggregator & BCS editorial reader",
+  "repository": "https://github.com/siyam-eng/bd-news-lens",
+  "keywords": ["python", "fastapi", "svelte", "news", "bangladesh", "heroku"],
+  "buildpacks": [
+    {
+      "url": "heroku/nodejs"
+    },
+    {
+      "url": "heroku/python"
+    }
+  ],
+  "formation": {
+    "web": {
+      "quantity": 1
+    }
+  },
+  "env": {
+    "GEMINI_API_KEY": {
+      "description": "Optional Gemini API key for cross-lingual clustering, framing synthesis, and BCS editorial grading (runs in --no-llm mode if unset).",
+      "required": false
+    },
+    "BDNEWS_NO_LLM": {
+      "description": "Set to 1 to force offline TF-IDF/heuristic mode without Gemini API calls.",
+      "value": "0",
+      "required": false
+    },
+    "BDNEWS_AUTO_REFRESH_MINUTES": {
+      "description": "Interval in minutes for background news pipeline refreshes (0 disables).",
+      "value": "180",
+      "required": false
+    },
+    "BDNEWS_REFRESH_ON_STARTUP": {
+      "description": "Set to 1 to generate digest.json in the background on startup when missing.",
+      "value": "1",
+      "required": false
+    },
+    "DATABASE_URL": {
+      "description": "Optional Neon or Heroku Postgres connection URI (pooled). Falls back to local SQLite if unset.",
+      "required": false
+    },
+    "DATABASE_URL_UNPOOLED": {
+      "description": "Optional direct/unpooled Neon Postgres connection URI for schema DDL.",
+      "required": false
+    }
+  }
+}

@@ -86,6 +86,7 @@ def create_app(
     editorials_grade_fn: Callable[..., Any] | None = None,
     database_url: str | None = None,
     unpooled_url: str | None = None,
+    refresh_if_missing: bool = False,
 ) -> FastAPI:
     """Create the local FastAPI application for BD News Lens."""
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -178,6 +179,16 @@ def create_app(
                         _spawn_refresh(no_llm=False)
 
             scheduler_task = asyncio.create_task(_auto_loop())
+        if (
+            refresh_if_missing
+            and not (export_dir / "digest.json").is_file()
+            and not lock.locked()
+            and not state.refreshing
+        ):
+            state.refreshing = True
+            state.stage = "ingesting"
+            state.stage_detail = "Initial startup refresh"
+            _spawn_refresh(no_llm=False)
         try:
             yield
         finally:
@@ -210,6 +221,15 @@ def create_app(
             last_ping_ok = ok
             last_ping_ts = time.monotonic()
         return ok
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, Any]:
+        db_ok = _get_cached_db_ok()
+        return {
+            "status": "ok" if db_ok else "degraded",
+            "database_backend": editorials_controller.store.backend,
+            "database_ok": db_ok,
+        }
 
     @app.get("/api/status", response_model=StatusResponse)
     def get_status() -> StatusResponse:

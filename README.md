@@ -69,6 +69,33 @@ Edit `config/editorials.yaml` to customize extraction thresholds (`settings`), B
 3. Under **Settings → Secrets and variables → Actions**, add `GEMINI_API_KEY` (optional; falls back to `--no-llm` if unset).
 4. Trigger **Update Digest and Deploy Pages** manually from the Actions tab (runs automatically every 3 hours via cron `0 */3 * * *`).
 
+## Heroku Deployment (Full Interactive Mode)
+
+The repository is configured for Heroku's Node.js + Python buildpacks (`app.json`, `Procfile`, `.python-version`, `requirements.txt`, `.slugignore`, and `bdnews.asgi:create_app_from_env`):
+
+```bash
+# 1. Create the Heroku app and configure buildpacks in order (Node.js builds web/dist first, Python runs second)
+heroku create <your-app-name>
+heroku buildpacks:clear -a <your-app-name>
+heroku buildpacks:add heroku/nodejs -a <your-app-name>
+heroku buildpacks:add heroku/python -a <your-app-name>
+
+# 2. Set optional Config Vars (omit DATABASE_URL to use ephemeral SQLite, or attach Neon / Heroku Postgres)
+heroku config:set GEMINI_API_KEY=<your-key> -a <your-app-name>
+# heroku config:set DATABASE_URL=<pooled-postgres-uri> DATABASE_URL_UNPOOLED=<direct-postgres-uri> -a <your-app-name>
+# Or: heroku addons:create heroku-postgresql:essential-0 -a <your-app-name>
+
+# 3. Deploy (or connect GitHub auto-deploys in the Heroku Dashboard)
+git push heroku master
+```
+
+If you update dependencies in `backend/pyproject.toml` / `backend/uv.lock`, regenerate the root `requirements.txt` before pushing:
+
+```bash
+uv --directory backend export --frozen --no-dev --no-hashes --no-emit-project --output-file ../requirements.txt
+printf "\n# Local backend package (non-editable for Heroku slug relocation)\n./backend\n" >> requirements.txt
+```
+
 ## Customizing Portals & Perspectives
 
 Edit `config/sources.yaml` directly to:
