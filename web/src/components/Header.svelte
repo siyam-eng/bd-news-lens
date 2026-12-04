@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { WorkspaceTab } from "../lib/editorialTypes";
   import type { DigestStats, LocalStatus, PipelineStage, UILang } from "../lib/types";
 
   interface Props {
@@ -8,6 +9,8 @@
     stats: DigestStats;
     localStatus: LocalStatus | null;
     refreshError: string | null;
+    workspace?: WorkspaceTab;
+    onWorkspaceChange?: (tab: WorkspaceTab) => void;
     onToggleLang: () => void;
     onToggleTheme: () => void;
     onOpenHealth: () => void;
@@ -21,6 +24,8 @@
     stats,
     localStatus,
     refreshError,
+    workspace = "news",
+    onWorkspaceChange = () => {},
     onToggleLang,
     onToggleTheme,
     onOpenHealth,
@@ -58,19 +63,21 @@
     </div>
 
     <div class="header-controls">
-      <button
-        type="button"
-        class="control-btn health-pill"
-        class:degraded={!allHealthy}
-        onclick={onOpenHealth}
-      >
-        <span class="dot" aria-hidden="true"></span>
-        <span lang={lang}>
-          {lang === "bn"
-            ? `${stats.sources_synced}/${stats.sources_total} পোর্টাল সক্রিয়`
-            : `${stats.sources_synced}/${stats.sources_total} portals synced`}
-        </span>
-      </button>
+      {#if workspace === "news"}
+        <button
+          type="button"
+          class="control-btn health-pill"
+          class:degraded={!allHealthy}
+          onclick={onOpenHealth}
+        >
+          <span class="dot" aria-hidden="true"></span>
+          <span lang={lang}>
+            {lang === "bn"
+              ? `${stats.sources_synced}/${stats.sources_total} পোর্টাল সক্রিয়`
+              : `${stats.sources_synced}/${stats.sources_total} portals synced`}
+          </span>
+        </button>
+      {/if}
 
       <button
         type="button"
@@ -93,7 +100,7 @@
         {scheme === "dark" ? "☀ Light" : "☾ Dark"}
       </button>
 
-      {#if localStatus !== null}
+      {#if workspace === "news" && localStatus !== null}
         <button
           type="button"
           class="control-btn refresh-btn"
@@ -111,7 +118,42 @@
     </div>
   </div>
 
-  {#if refreshError}
+  <nav class="workspace-nav" aria-label="Workspace">
+    <div class="workspace-tabs" role="tablist" aria-label="Workspace views">
+      <button
+        type="button"
+        role="tab"
+        class="ws-tab"
+        class:active={workspace === "news"}
+        aria-selected={workspace === "news"}
+        onclick={() => onWorkspaceChange("news")}
+      >
+        News
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="ws-tab"
+        class:active={workspace === "editorials"}
+        aria-selected={workspace === "editorials"}
+        onclick={() => onWorkspaceChange("editorials")}
+      >
+        BCS Editorials
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="ws-tab"
+        class:active={workspace === "notebook"}
+        aria-selected={workspace === "notebook"}
+        onclick={() => onWorkspaceChange("notebook")}
+      >
+        Essay Notebook
+      </button>
+    </div>
+  </nav>
+
+  {#if workspace === "news" && refreshError}
     <p class="refresh-error" role="alert">{refreshError}</p>
   {/if}
 </header>
@@ -230,5 +272,43 @@
     background: var(--crimson-soft);
     color: var(--crimson);
     font-size: 0.85rem;
+  }
+
+  .workspace-nav {
+    margin-top: 14px;
+    display: flex;
+    align-items: center;
+  }
+
+  .workspace-tabs {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-muted);
+  }
+
+  .ws-tab {
+    border: none;
+    border-radius: 6px;
+    padding: 6px 14px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 0.88rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .ws-tab:hover {
+    color: var(--ink);
+  }
+
+  .ws-tab.active {
+    background: var(--surface);
+    color: var(--brand);
+    box-shadow: 0 1px 2px rgba(15, 20, 18, 0.08);
   }
 </style>

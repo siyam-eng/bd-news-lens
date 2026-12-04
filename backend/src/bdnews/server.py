@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from bdnews.config import load_config
+from bdnews.editorials.router import EditorialsController, create_editorials_router
 from bdnews.models import PipelineStage
 from bdnews.pipeline.runner import run_pipeline_async
 
@@ -74,10 +75,34 @@ def create_app(
     static_dir: Path,
     auto_refresh_minutes: int | None = None,
     run_fn: Callable[..., Any] | None = None,
+    editorials_config_path: Path | None = None,
+    editorials_db_path: Path | None = None,
+    editorials_fetch_fn: Callable[..., Any] | None = None,
+    editorials_grade_fn: Callable[..., Any] | None = None,
 ) -> FastAPI:
     """Create the local FastAPI application for BD News Lens."""
     export_dir.mkdir(parents=True, exist_ok=True)
     static_dir.mkdir(parents=True, exist_ok=True)
+
+    resolved_editorials_cfg: Path | None
+    if editorials_config_path is not None:
+        resolved_editorials_cfg = editorials_config_path
+    else:
+        sibling = config_path.parent / "editorials.yaml"
+        resolved_editorials_cfg = sibling if sibling.is_file() else None
+
+    resolved_editorials_db = (
+        editorials_db_path
+        if editorials_db_path is not None
+        else db_path.parent / "editorials.db"
+    )
+    editorials_controller = EditorialsController(
+        config_path=resolved_editorials_cfg,
+        db_path=resolved_editorials_db,
+        llm_config_path=config_path,
+        fetch_fn=editorials_fetch_fn,
+        grade_fn=editorials_grade_fn,
+    )
 
     lock = asyncio.Lock()
     state = _ServerState(last_run_at=_read_existing_last_run(export_dir))
@@ -149,6 +174,7 @@ def create_app(
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            await editorials_controller.shutdown()
 
     app = FastAPI(title="BD News Lens Local Server", lifespan=lifespan)
 
@@ -183,6 +209,7 @@ def create_app(
         response.status_code = 202
         return {"started": True, "stage": state.stage}
 
+    app.include_router(create_editorials_router(editorials_controller))
     app.mount("/data", StaticFiles(directory=str(export_dir)), name="data")
     app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
     return app

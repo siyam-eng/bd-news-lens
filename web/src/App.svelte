@@ -1,16 +1,31 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import EditorialFeed from "./components/editorials/EditorialFeed.svelte";
+  import EditorialReader from "./components/editorials/EditorialReader.svelte";
+  import EssayNotebook from "./components/editorials/EssayNotebook.svelte";
   import FilterBar from "./components/FilterBar.svelte";
   import Header from "./components/Header.svelte";
   import HealthModal from "./components/HealthModal.svelte";
   import HeroCard from "./components/HeroCard.svelte";
   import StoryCard from "./components/StoryCard.svelte";
   import { detectLocalMode, loadDigest, triggerRefresh } from "./lib/api";
+  import type { WorkspaceTab } from "./lib/editorialTypes";
   import { filterStories } from "./lib/filters";
   import { getEffectiveScheme, initThemeSync, toggleColorScheme } from "./lib/theme";
-  import type { DigestV1, LocalStatus, UILang } from "./lib/types";
+  import type { DigestStats, DigestV1, LocalStatus, UILang } from "./lib/types";
 
   const PAGE_SIZE = 25;
+
+  const FALLBACK_STATS: DigestStats = {
+    sources_total: 0,
+    sources_synced: 0,
+    articles_in_window: 0,
+    stories_total: 0,
+    stories_analyzed: 0,
+    blindspots_count: 0,
+    api_calls_made: 0,
+    cache_hits: 0,
+  };
 
   function readSavedLang(): UILang {
     try {
@@ -20,12 +35,98 @@
     }
   }
 
+  const UI_STATE_KEY = "bdnews-ui-state";
+
+  interface NavState {
+    workspace: WorkspaceTab;
+    selectedEditorialId: string | null;
+  }
+
+  function parseHashNav(hash: string): NavState | null {
+    const clean = hash.replace(/^#\/?/, "").trim();
+    if (!clean) return null;
+    if (clean === "news") {
+      return { workspace: "news", selectedEditorialId: null };
+    }
+    if (clean === "notebook") {
+      return { workspace: "notebook", selectedEditorialId: null };
+    }
+    if (clean === "editorials") {
+      return { workspace: "editorials", selectedEditorialId: null };
+    }
+    if (clean.startsWith("editorials/")) {
+      const id = decodeURIComponent(clean.slice("editorials/".length)).trim();
+      return { workspace: "editorials", selectedEditorialId: id || null };
+    }
+    return null;
+  }
+
+  function readInitialNavState(): NavState {
+    if (typeof window !== "undefined") {
+      const fromHash = parseHashNav(window.location.hash);
+      if (fromHash) return fromHash;
+    }
+    try {
+      const raw = localStorage.getItem(UI_STATE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<NavState>;
+        if (
+          parsed.workspace === "news" ||
+          parsed.workspace === "editorials" ||
+          parsed.workspace === "notebook"
+        ) {
+          return {
+            workspace: parsed.workspace,
+            selectedEditorialId:
+              parsed.workspace === "editorials" && typeof parsed.selectedEditorialId === "string"
+                ? parsed.selectedEditorialId
+                : null,
+          };
+        }
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+    return { workspace: "news", selectedEditorialId: null };
+  }
+
+  function persistNavState(nextWorkspace: WorkspaceTab, nextArticleId: string | null) {
+    try {
+      localStorage.setItem(
+        UI_STATE_KEY,
+        JSON.stringify({ workspace: nextWorkspace, selectedEditorialId: nextArticleId })
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+    if (typeof window !== "undefined") {
+      const nextHash =
+        nextWorkspace === "editorials"
+          ? nextArticleId
+            ? `#editorials/${encodeURIComponent(nextArticleId)}`
+            : "#editorials"
+          : nextWorkspace === "notebook"
+            ? "#notebook"
+            : "#news";
+      if (window.location.hash !== nextHash) {
+        window.history.replaceState(null, "", nextHash);
+      }
+    }
+  }
+
+  const initialNav = readInitialNavState();
+
   let lang: UILang = $state(readSavedLang());
   let scheme: "light" | "dark" = $state(getEffectiveScheme());
   let digest: DigestV1 | null = $state(null);
   let loadError: string | null = $state(null);
   let localStatus: LocalStatus | null = $state(null);
+  let localChecked: boolean = $state(false);
   let refreshError: string | null = $state(null);
+
+  let workspace: WorkspaceTab = $state(initialNav.workspace);
+  let selectedEditorialId: string | null = $state(initialNav.selectedEditorialId);
+  let focusAnnotationId: string | null = $state(null);
 
   let view: "top" | "blindspots" = $state("top");
   let topic = $state("All");
@@ -33,6 +134,10 @@
   let query = $state("");
   let visibleCount = $state(PAGE_SIZE);
   let healthOpen = $state(false);
+
+  let isReaderWide = $derived(
+    workspace === "editorials" && selectedEditorialId !== null && localStatus !== null
+  );
 
   let filteredStories = $derived(
     digest ? filterStories(digest.stories, { view, topic, perspective, query }) : []
@@ -89,114 +194,207 @@
     }
   }
 
+  function handleWorkspaceChange(tab: WorkspaceTab) {
+    workspace = tab;
+    if (tab !== "editorials") {
+      selectedEditorialId = null;
+      focusAnnotationId = null;
+    }
+    persistNavState(workspace, selectedEditorialId);
+  }
+
+  function handleOpenEditorial(articleId: string, annotationId: string | null = null) {
+    workspace = "editorials";
+    selectedEditorialId = articleId;
+    focusAnnotationId = annotationId;
+    persistNavState(workspace, selectedEditorialId);
+  }
+
   onMount(() => {
     const cleanupTheme = initThemeSync((nextScheme) => {
       scheme = nextScheme;
     });
 
-    void (async () => {
+    const onHashChange = () => {
+      const fromHash = parseHashNav(window.location.hash);
+      if (!fromHash) return;
+      workspace = fromHash.workspace;
+      selectedEditorialId = fromHash.selectedEditorialId;
+      focusAnnotationId = null;
       try {
-        const [loadedDigest, detectedStatus] = await Promise.all([
-          loadDigest(),
-          detectLocalMode(),
-        ]);
-        digest = loadedDigest;
-        localStatus = detectedStatus;
-        if (detectedStatus?.refreshing) {
-          void pollUntilIdle();
-        }
-      } catch (err) {
+        localStorage.setItem(
+          UI_STATE_KEY,
+          JSON.stringify({ workspace, selectedEditorialId })
+        );
+      } catch {
+        // Ignore storage errors.
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+
+    void (async () => {
+      const [digestResult, statusResult] = await Promise.allSettled([
+        loadDigest(),
+        detectLocalMode(),
+      ]);
+
+      const detectedStatus = statusResult.status === "fulfilled" ? statusResult.value : null;
+      localStatus = detectedStatus;
+      localChecked = true;
+
+      if (digestResult.status === "fulfilled") {
+        digest = digestResult.value;
+      } else {
+        const err = digestResult.reason;
         loadError = err instanceof Error ? err.message : String(err);
+      }
+
+      if (detectedStatus?.refreshing) {
+        void pollUntilIdle();
       }
     })();
 
-    return cleanupTheme;
+    return () => {
+      cleanupTheme();
+      window.removeEventListener("hashchange", onHashChange);
+    };
   });
 </script>
 
-<div class="page-shell">
-  {#if digest}
+<div class="page-shell" class:wide={isReaderWide}>
+  {#if digest || localStatus !== null}
     <Header
       {lang}
       {scheme}
-      generatedAtBst={digest.generated_at_bst}
-      stats={digest.stats}
+      generatedAtBst={digest ? digest.generated_at_bst : "—"}
+      stats={digest ? digest.stats : FALLBACK_STATS}
       {localStatus}
       {refreshError}
+      {workspace}
+      onWorkspaceChange={handleWorkspaceChange}
       onToggleLang={handleToggleLang}
       onToggleTheme={handleToggleTheme}
       onOpenHealth={() => (healthOpen = true)}
       onRefresh={handleRefresh}
     />
 
-    <FilterBar
-      {lang}
-      {view}
-      {topic}
-      {perspective}
-      {query}
-      blindspotsCount={digest.stats.blindspots_count}
-      perspectivesMeta={digest.perspectives_meta}
-      llmMode={digest.llm_mode}
-      analysisModel={digest.models_used.analysis}
-      onViewChange={(v) => {
-        view = v;
-        visibleCount = PAGE_SIZE;
-      }}
-      onTopicChange={(t) => {
-        topic = t;
-        visibleCount = PAGE_SIZE;
-      }}
-      onPerspectiveChange={(p) => {
-        perspective = p;
-        visibleCount = PAGE_SIZE;
-      }}
-      onQueryChange={(q) => {
-        query = q;
-        visibleCount = PAGE_SIZE;
-      }}
-    />
+    {#if workspace === "news"}
+      {#if digest}
+        <FilterBar
+          {lang}
+          {view}
+          {topic}
+          {perspective}
+          {query}
+          blindspotsCount={digest.stats.blindspots_count}
+          perspectivesMeta={digest.perspectives_meta}
+          llmMode={digest.llm_mode}
+          analysisModel={digest.models_used.analysis}
+          onViewChange={(v) => {
+            view = v;
+            visibleCount = PAGE_SIZE;
+          }}
+          onTopicChange={(t) => {
+            topic = t;
+            visibleCount = PAGE_SIZE;
+          }}
+          onPerspectiveChange={(p) => {
+            perspective = p;
+            visibleCount = PAGE_SIZE;
+          }}
+          onQueryChange={(q) => {
+            query = q;
+            visibleCount = PAGE_SIZE;
+          }}
+        />
 
-    <main class="story-feed">
-      {#if shownStories.length === 0}
-        <p class="empty-state" lang={lang}>
-          {lang === "bn"
-            ? "নির্বাচিত ফিল্টারে কোনো সংবাদ পাওয়া যায়নি।"
-            : "No stories match the current filters."}
-        </p>
-      {:else}
-        {#if leadStory}
-          <HeroCard story={leadStory} perspectivesMeta={digest.perspectives_meta} {lang} />
-        {/if}
-
-        {#each streamStories as story (story.cluster_id)}
-          <StoryCard {story} perspectivesMeta={digest.perspectives_meta} {lang} />
-        {/each}
-
-        {#if hasMore}
-          <div class="load-more-wrap">
-            <button
-              type="button"
-              class="load-more-btn"
-              onclick={() => (visibleCount += PAGE_SIZE)}
-              lang={lang}
-            >
+        <main class="story-feed">
+          {#if shownStories.length === 0}
+            <p class="empty-state" lang={lang}>
               {lang === "bn"
-                ? `আরও সংবাদ দেখুন (${filteredStories.length - visibleCount}টি বাকি)`
-                : `Show more stories (${filteredStories.length - visibleCount} remaining)`}
-            </button>
-          </div>
-        {/if}
-      {/if}
-    </main>
+                ? "নির্বাচিত ফিল্টারে কোনো সংবাদ পাওয়া যায়নি।"
+                : "No stories match the current filters."}
+            </p>
+          {:else}
+            {#if leadStory}
+              <HeroCard story={leadStory} perspectivesMeta={digest.perspectives_meta} {lang} />
+            {/if}
 
-    <HealthModal
-      open={healthOpen}
-      sourceHealth={digest.source_health}
-      perspectivesMeta={digest.perspectives_meta}
-      {lang}
-      onClose={() => (healthOpen = false)}
-    />
+            {#each streamStories as story (story.cluster_id)}
+              <StoryCard {story} perspectivesMeta={digest.perspectives_meta} {lang} />
+            {/each}
+
+            {#if hasMore}
+              <div class="load-more-wrap">
+                <button
+                  type="button"
+                  class="load-more-btn"
+                  onclick={() => (visibleCount += PAGE_SIZE)}
+                  lang={lang}
+                >
+                  {lang === "bn"
+                    ? `আরও সংবাদ দেখুন (${filteredStories.length - visibleCount}টি বাকি)`
+                    : `Show more stories (${filteredStories.length - visibleCount} remaining)`}
+                </button>
+              </div>
+            {/if}
+          {/if}
+        </main>
+
+        <HealthModal
+          open={healthOpen}
+          sourceHealth={digest.source_health}
+          perspectivesMeta={digest.perspectives_meta}
+          {lang}
+          onClose={() => (healthOpen = false)}
+        />
+      {:else if loadError}
+        <main class="state-box" role="alert">
+          <h1>BD News Lens</h1>
+          <p>{loadError}</p>
+        </main>
+      {:else}
+        <main class="state-box">
+          <h1>BD News Lens</h1>
+          <p>Loading latest Bangladesh headlines...</p>
+        </main>
+      {/if}
+    {:else if !localChecked}
+      <main class="state-box">
+        <p>Restoring workspace...</p>
+      </main>
+    {:else if localStatus === null}
+      <main class="static-fallback-card" role="region" aria-label="Local mode required">
+        <h2>
+          {workspace === "editorials" ? "BCS Editorial Desk" : "Essay Notebook"} requires local mode
+        </h2>
+        <p>
+          Scraping editorials, importing custom opinion pieces, and saving highlights or vocabulary
+          notes to SQLite requires running <code>bdnews serve</code> locally.
+        </p>
+      </main>
+    {:else if workspace === "editorials"}
+      {#if selectedEditorialId}
+        <EditorialReader
+          articleId={selectedEditorialId}
+          {focusAnnotationId}
+          onBack={() => {
+            selectedEditorialId = null;
+            focusAnnotationId = null;
+            persistNavState("editorials", null);
+          }}
+          onDeleted={() => {
+            selectedEditorialId = null;
+            focusAnnotationId = null;
+            persistNavState("editorials", null);
+          }}
+        />
+      {:else}
+        <EditorialFeed onSelectArticle={(id) => handleOpenEditorial(id, null)} />
+      {/if}
+    {:else}
+      <EssayNotebook onOpenArticle={(articleId, annotationId) => handleOpenEditorial(articleId, annotationId)} />
+    {/if}
   {:else if loadError}
     <main class="state-box" role="alert">
       <h1>BD News Lens</h1>
@@ -223,6 +421,35 @@
     padding: 40px 20px;
     text-align: center;
     color: var(--muted);
+  }
+
+  .static-fallback-card {
+    margin: 28px auto;
+    max-width: 640px;
+    padding: 24px 28px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+  }
+
+  .static-fallback-card h2 {
+    margin: 0 0 10px;
+    font-family: var(--font-serif);
+    font-size: 1.3rem;
+  }
+
+  .static-fallback-card p {
+    margin: 0 0 8px;
+    color: var(--muted);
+    line-height: 1.55;
+  }
+
+  .static-fallback-card code {
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: var(--surface-muted);
+    color: var(--ink);
+    font-size: 0.9em;
   }
 
   .load-more-wrap {

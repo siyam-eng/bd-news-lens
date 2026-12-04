@@ -1,0 +1,282 @@
+settings:
+  min_word_count: 180
+  max_articles_per_source: 10
+  polite_delay_seconds: 0.4
+  timeout_seconds: 20
+
+themes:
+  - id: economy_ldc
+    label: "Economy, LDC & Development"
+    description: "Macroeconomics, LDC graduation, trade, banking, remittance, fiscal policy, and infrastructure."
+    color: "#0b6b4f"
+    keywords:
+      - LDC graduation
+      - middle-income
+      - GDP
+      - inflation
+      - remittance
+      - RMG
+      - ready-made garment
+      - export diversification
+      - Bangladesh Bank
+      - monetary policy
+      - banking
+      - IMF
+      - World Bank
+      - ADB
+      - Blue Economy
+      - Padma Bridge
+      - Payra
+      - BEZA
+      - EPZ
+      - fiscal
+      - budget
+      - tariff
+      - trade deficit
+      - agriculture
+      - food security
+      - WTO
+      - FDI
+      - SME
+      - macroeconomic
+      - central bank
+      - foreign reserve
+
+  - id: governance_democracy
+    label: "Governance & Institutions"
+    description: "Constitutional reform, rule of law, anti-corruption, public administration, judiciary, and human rights."
+    color: "#2563eb"
+    keywords:
+      - democracy
+      - governance
+      - good governance
+      - rule of law
+      - constitution
+      - anti-corruption
+      - corruption
+      - transparency
+      - accountability
+      - judiciary
+      - election
+      - civil service
+      - public administration
+      - institutional reform
+      - human rights
+      - press freedom
+      - bureaucracy
+      - local government
+      - parliament
+      - Transparency International
+
+  - id: climate_environment
+    label: "Climate & Sustainability"
+    description: "Climate emergency, COP diplomacy, renewable energy, Delta Plan, disaster resilience, and biodiversity."
+    color: "#0d9488"
+    keywords:
+      - climate change
+      - climate emergency
+      - COP
+      - IPCC
+      - Loss and Damage
+      - renewable energy
+      - solar
+      - carbon
+      - emissions
+      - Delta Plan
+      - flood
+      - cyclone
+      - salinity
+      - disaster management
+      - river
+      - biodiversity
+      - pollution
+      - plastic
+      - deforestation
+      - Sundarbans
+      - green transition
+      - sustainable
+      - net zero
+
+  - id: social_youth_digital
+    label: "Society, Youth & Tech"
+    description: "Demographic dividend, education, AI & digital literacy, healthcare, gender equity, labor, and urbanization."
+    color: "#7c3aed"
+    keywords:
+      - youth
+      - demographic dividend
+      - women empowerment
+      - gender gap
+      - education
+      - technical education
+      - mental health
+      - social media
+      - digital literacy
+      - artificial intelligence
+      - AI
+      - cyber
+      - healthcare
+      - public health
+      - pandemic
+      - social safety net
+      - inequality
+      - poverty
+      - labor
+      - migration
+      - urbanization
+      - teen
+      - depression
+
+  - id: geopolitics_ir
+    label: "Geopolitics & Foreign Policy"
+    description: "Indo-Pacific strategy, Bay of Bengal, regional diplomacy, Rohingya crisis, multilateralism, and global security."
+    color: "#d97706"
+    keywords:
+      - geopolitics
+      - foreign policy
+      - Indo-Pacific
+      - Bay of Bengal
+      - Quad
+      - BRI
+      - Belt and Road
+      - US-China
+      - China
+      - India
+      - Myanmar
+      - Rohingya
+      - ASEAN
+      - UN
+      - Security Council
+      - diplomacy
+      - multilateral
+      - sanctions
+      - NATO
+      - Middle East
+      - Gaza
+      - Ukraine
+      - Russia
+      - soft power
+      - maritime
+      - sovereignty
+      - refugee
+      - nuclear
+      - trade war
+      - strategic
+
+  - id: history_culture
+    label: "History, Culture & Identity"
+    description: "Liberation War 1971, Language Movement 1952, heritage, literature, pluralism, and constitutional history."
+    color: "#c4202b"
+    keywords:
+      - Liberation War
+      - "1971"
+      - "1952"
+      - Language Movement
+      - heritage
+      - culture
+      - literature
+      - national identity
+      - Tagore
+      - Nazrul
+      - Bangla language
+      - UNESCO
+      - pluralism
+      - secularism
+      - constitutional history
+
+sources:
+  # --- Bangladesh Editorials & Views (5) ---
+  - id: daily_star_editorial
+    name: "The Daily Star Editorial"
+    scope: bangladesh
+    language: en
+    kind: rss
+    rss_url: "https://www.thedailystar.net/opinion/editorial/rss.xml"
+    enabled: true
+
+  - id: daily_star_views
+    name: "The Daily Star Views"
+    scope: bangladesh
+    language: en
+    kind: rss
+    rss_url: "https://www.thedailystar.net/opinion/views/rss.xml"
+    enabled: true
+
+  - id: tbs_thoughts
+    name: "The Business Standard Thoughts"
+    scope: bangladesh
+    language: en
+    kind: rss
+    rss_url: "https://www.tbsnews.net/thoughts/rss.xml"
+    enabled: true
+
+  - id: dhaka_tribune_opinion
+    name: "Dhaka Tribune Opinion"
+    scope: bangladesh
+    language: en
+    kind: html
+    section_url: "https://www.dhakatribune.com/opinion"
+    link_selector: 'a[href*="/opinion/"]'
+    url_include_pattern: "/opinion/"
+    enabled: true
+
+  - id: new_age_editorial
+    name: "New Age Editorial"
+    scope: bangladesh
+    language: en
+    kind: html
+    section_url: "https://www.newagebd.net/articlelist/25/editorial"
+    link_selector: 'a[href*="/post/editorial/"]'
+    url_include_pattern: "/post/editorial/"
+    enabled: true
+
+  # --- International Opinion & Policy (6) ---
+  - id: lowy_interpreter
+    name: "The Interpreter (Lowy Institute)"
+    scope: international
+    language: en
+    kind: rss
+    rss_url: "https://www.lowyinstitute.org/the-interpreter/rss.xml"
+    enabled: true
+
+  - id: south_asian_voices
+    name: "South Asian Voices"
+    scope: international
+    language: en
+    kind: rss
+    rss_url: "https://southasianvoices.org/feed/"
+    enabled: true
+
+  - id: the_conversation
+    name: "The Conversation (Global)"
+    scope: international
+    language: en
+    kind: rss
+    rss_url: "https://theconversation.com/global/articles.atom"
+    enabled: true
+
+  - id: crisis_group
+    name: "International Crisis Group"
+    scope: international
+    language: en
+    kind: rss
+    rss_url: "https://www.crisisgroup.org/rss.xml"
+    prefer_rss_content: true
+    enabled: true
+
+  - id: atlantic_council
+    name: "Atlantic Council"
+    scope: international
+    language: en
+    kind: rss
+    rss_url: "https://www.atlanticcouncil.org/feed/"
+    enabled: true
+
+  - id: aljazeera_opinion
+    name: "Al Jazeera Opinion"
+    scope: international
+    language: en
+    kind: html
+    section_url: "https://www.aljazeera.com/opinion/"
+    link_selector: 'a[href*="/opinions/"]'
+    url_include_pattern: "/opinions/"
+    enabled: true

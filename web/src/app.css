@@ -14,6 +14,30 @@
   --amber-light: #a15c07;
   --amber-soft-light: #fef3c7;
 
+  --hl-data-bg-light: #fef3c7;
+  --hl-data-line-light: #b45309;
+  --hl-policy-bg-light: #dff5ee;
+  --hl-policy-line-light: #0b6b4f;
+  --hl-arg-bg-light: #dbeafe;
+  --hl-arg-line-light: #1d4ed8;
+  --hl-vocab-bg-light: #f3e8ff;
+  --hl-vocab-line-light: #7e22ce;
+  --hl-note-bg-light: #edece8;
+  --hl-note-line-light: #57534e;
+
+  --tier-must-bg-light: #def7ec;
+  --tier-must-fg-light: #046c4e;
+  --tier-must-border-light: #84e1bc;
+  --tier-high-bg-light: #e0f2fe;
+  --tier-high-fg-light: #075985;
+  --tier-high-border-light: #7dd3fc;
+  --tier-worth-bg-light: #fef3c7;
+  --tier-worth-fg-light: #92400e;
+  --tier-worth-border-light: #fcd34d;
+  --tier-skim-bg-light: #ecefee;
+  --tier-skim-fg-light: #4e5a55;
+  --tier-skim-border-light: #cbd5d0;
+
   --bg-dark: #0f1412;
   --surface-dark: #161d1a;
   --surface-muted-dark: #1f2925;
@@ -27,6 +51,30 @@
   --amber-dark: #f5b942;
   --amber-soft-dark: #33260c;
 
+  --hl-data-bg-dark: #3b2c0d;
+  --hl-data-line-dark: #fbbf24;
+  --hl-policy-bg-dark: #14382c;
+  --hl-policy-line-dark: #43c59e;
+  --hl-arg-bg-dark: #192d4a;
+  --hl-arg-line-dark: #60a5fa;
+  --hl-vocab-bg-dark: #2e1f47;
+  --hl-vocab-line-dark: #c084fc;
+  --hl-note-bg-dark: #282e2b;
+  --hl-note-line-dark: #a8a29e;
+
+  --tier-must-bg-dark: #0e382b;
+  --tier-must-fg-dark: #6ee7b7;
+  --tier-must-border-dark: #1f6b53;
+  --tier-high-bg-dark: #102d44;
+  --tier-high-fg-dark: #7dd3fc;
+  --tier-high-border-dark: #1d5178;
+  --tier-worth-bg-dark: #38280b;
+  --tier-worth-fg-dark: #fcd34d;
+  --tier-worth-border-dark: #714e13;
+  --tier-skim-bg-dark: #1f2925;
+  --tier-skim-fg-dark: #a8b7b0;
+  --tier-skim-border-dark: #34433d;
+
   --bg: var(--bg-light);
   --surface: var(--surface-light);
   --surface-muted: var(--surface-muted-light);
@@ -39,6 +87,28 @@
   --crimson-soft: var(--crimson-soft-light);
   --amber: var(--amber-light);
   --amber-soft: var(--amber-soft-light);
+  --hl-data-bg: var(--hl-data-bg-light);
+  --hl-data-line: var(--hl-data-line-light);
+  --hl-policy-bg: var(--hl-policy-bg-light);
+  --hl-policy-line: var(--hl-policy-line-light);
+  --hl-arg-bg: var(--hl-arg-bg-light);
+  --hl-arg-line: var(--hl-arg-line-light);
+  --hl-vocab-bg: var(--hl-vocab-bg-light);
+  --hl-vocab-line: var(--hl-vocab-line-light);
+  --hl-note-bg: var(--hl-note-bg-light);
+  --hl-note-line: var(--hl-note-line-light);
+  --tier-must-bg: var(--tier-must-bg-light);
+  --tier-must-fg: var(--tier-must-fg-light);
+  --tier-must-border: var(--tier-must-border-light);
+  --tier-high-bg: var(--tier-high-bg-light);
+  --tier-high-fg: var(--tier-high-fg-light);
+  --tier-high-border: var(--tier-high-border-light);
+  --tier-worth-bg: var(--tier-worth-bg-light);
+  --tier-worth-fg: var(--tier-worth-fg-light);
+  --tier-worth-border: var(--tier-worth-border-light);
+  --tier-skim-bg: var(--tier-skim-bg-light);
+  --tier-skim-fg: var(--tier-skim-fg-light);
+  --tier-skim-border: var(--tier-skim-border-light);
 
   @media (prefers-color-scheme: dark) {
     --bg: var(--bg-dark);
@@ -53,6 +123,28 @@
     --crimson-soft: var(--crimson-soft-dark);
     --amber: var(--amber-dark);
     --amber-soft: var(--amber-soft-dark);
+    --hl-data-bg: var(--hl-data-bg-dark);
+    --hl-data-line: var(--hl-data-line-dark);
+    --hl-policy-bg: var(--hl-policy-bg-dark);
+    --hl-policy-line: var(--hl-policy-line-dark);
+    --hl-arg-bg: var(--hl-arg-bg-dark);
+    --hl-arg-line: var(--hl-arg-line-dark);
+    --hl-vocab-bg: var(--hl-vocab-bg-dark);
+    --hl-vocab-line: var(--hl-vocab-line-dark);
+    --hl-note-bg: var(--hl-note-bg-dark);
+    --hl-note-line: var(--hl-note-line-dark);
+    --tier-must-bg: var(--tier-must-bg-dark);
+    --tier-must-fg: var(--tier-must-fg-dark);
+    --tier-must-border: var(--tier-must-border-dark);
+    --tier-high-bg: var(--tier-high-bg-dark);
+    --tier-high-fg: var(--tier-high-fg-dark);
+    --tier-high-border: var(--tier-high-border-dark);
+    --tier-worth-bg: var(--tier-worth-bg-dark);
+    --tier-worth-fg: var(--tier-worth-fg-dark);
+    --tier-worth-border: var(--tier-worth-border-dark);
+    --tier-skim-bg: var(--tier-skim-bg-dark);
+    --tier-skim-fg: var(--tier-skim-fg-dark);
+    --tier-skim-border: var(--tier-skim-border-dark);
   }
 
   &:has(> head > meta[name="color-scheme"][content="dark"]) {
@@ -69,6 +161,28 @@
     --crimson-soft: var(--crimson-soft-dark);
     --amber: var(--amber-dark);
     --amber-soft: var(--amber-soft-dark);
+    --hl-data-bg: var(--hl-data-bg-dark);
+    --hl-data-line: var(--hl-data-line-dark);
+    --hl-policy-bg: var(--hl-policy-bg-dark);
+    --hl-policy-line: var(--hl-policy-line-dark);
+    --hl-arg-bg: var(--hl-arg-bg-dark);
+    --hl-arg-line: var(--hl-arg-line-dark);
+    --hl-vocab-bg: var(--hl-vocab-bg-dark);
+    --hl-vocab-line: var(--hl-vocab-line-dark);
+    --hl-note-bg: var(--hl-note-bg-dark);
+    --hl-note-line: var(--hl-note-line-dark);
+    --tier-must-bg: var(--tier-must-bg-dark);
+    --tier-must-fg: var(--tier-must-fg-dark);
+    --tier-must-border: var(--tier-must-border-dark);
+    --tier-high-bg: var(--tier-high-bg-dark);
+    --tier-high-fg: var(--tier-high-fg-dark);
+    --tier-high-border: var(--tier-high-border-dark);
+    --tier-worth-bg: var(--tier-worth-bg-dark);
+    --tier-worth-fg: var(--tier-worth-fg-dark);
+    --tier-worth-border: var(--tier-worth-border-dark);
+    --tier-skim-bg: var(--tier-skim-bg-dark);
+    --tier-skim-fg: var(--tier-skim-fg-dark);
+    --tier-skim-border: var(--tier-skim-border-dark);
   }
 
   &:has(> head > meta[name="color-scheme"][content="light"]) {
@@ -85,6 +199,28 @@
     --crimson-soft: var(--crimson-soft-light);
     --amber: var(--amber-light);
     --amber-soft: var(--amber-soft-light);
+    --hl-data-bg: var(--hl-data-bg-light);
+    --hl-data-line: var(--hl-data-line-light);
+    --hl-policy-bg: var(--hl-policy-bg-light);
+    --hl-policy-line: var(--hl-policy-line-light);
+    --hl-arg-bg: var(--hl-arg-bg-light);
+    --hl-arg-line: var(--hl-arg-line-light);
+    --hl-vocab-bg: var(--hl-vocab-bg-light);
+    --hl-vocab-line: var(--hl-vocab-line-light);
+    --hl-note-bg: var(--hl-note-bg-light);
+    --hl-note-line: var(--hl-note-line-light);
+    --tier-must-bg: var(--tier-must-bg-light);
+    --tier-must-fg: var(--tier-must-fg-light);
+    --tier-must-border: var(--tier-must-border-light);
+    --tier-high-bg: var(--tier-high-bg-light);
+    --tier-high-fg: var(--tier-high-fg-light);
+    --tier-high-border: var(--tier-high-border-light);
+    --tier-worth-bg: var(--tier-worth-bg-light);
+    --tier-worth-fg: var(--tier-worth-fg-light);
+    --tier-worth-border: var(--tier-worth-border-light);
+    --tier-skim-bg: var(--tier-skim-bg-light);
+    --tier-skim-fg: var(--tier-skim-fg-light);
+    --tier-skim-border: var(--tier-skim-border-light);
   }
 
   @supports (color: light-dark(white, black)) {
@@ -100,9 +236,33 @@
     --crimson-soft: light-dark(var(--crimson-soft-light), var(--crimson-soft-dark));
     --amber: light-dark(var(--amber-light), var(--amber-dark));
     --amber-soft: light-dark(var(--amber-soft-light), var(--amber-soft-dark));
+    --hl-data-bg: light-dark(var(--hl-data-bg-light), var(--hl-data-bg-dark));
+    --hl-data-line: light-dark(var(--hl-data-line-light), var(--hl-data-line-dark));
+    --hl-policy-bg: light-dark(var(--hl-policy-bg-light), var(--hl-policy-bg-dark));
+    --hl-policy-line: light-dark(var(--hl-policy-line-light), var(--hl-policy-line-dark));
+    --hl-arg-bg: light-dark(var(--hl-arg-bg-light), var(--hl-arg-bg-dark));
+    --hl-arg-line: light-dark(var(--hl-arg-line-light), var(--hl-arg-line-dark));
+    --hl-vocab-bg: light-dark(var(--hl-vocab-bg-light), var(--hl-vocab-bg-dark));
+    --hl-vocab-line: light-dark(var(--hl-vocab-line-light), var(--hl-vocab-line-dark));
+    --hl-note-bg: light-dark(var(--hl-note-bg-light), var(--hl-note-bg-dark));
+    --hl-note-line: light-dark(var(--hl-note-line-light), var(--hl-note-line-dark));
+    --tier-must-bg: light-dark(var(--tier-must-bg-light), var(--tier-must-bg-dark));
+    --tier-must-fg: light-dark(var(--tier-must-fg-light), var(--tier-must-fg-dark));
+    --tier-must-border: light-dark(var(--tier-must-border-light), var(--tier-must-border-dark));
+    --tier-high-bg: light-dark(var(--tier-high-bg-light), var(--tier-high-bg-dark));
+    --tier-high-fg: light-dark(var(--tier-high-fg-light), var(--tier-high-fg-dark));
+    --tier-high-border: light-dark(var(--tier-high-border-light), var(--tier-high-border-dark));
+    --tier-worth-bg: light-dark(var(--tier-worth-bg-light), var(--tier-worth-bg-dark));
+    --tier-worth-fg: light-dark(var(--tier-worth-fg-light), var(--tier-worth-fg-dark));
+    --tier-worth-border: light-dark(var(--tier-worth-border-light), var(--tier-worth-border-dark));
+    --tier-skim-bg: light-dark(var(--tier-skim-bg-light), var(--tier-skim-bg-dark));
+    --tier-skim-fg: light-dark(var(--tier-skim-fg-light), var(--tier-skim-fg-dark));
+    --tier-skim-border: light-dark(var(--tier-skim-border-light), var(--tier-skim-border-dark));
   }
 
   --font-serif: "Newsreader", "Noto Serif Bengali", Georgia, serif;
+  --font-reader-serif: "Literata", "Noto Serif Bengali", Georgia, serif;
+  --font-reader-sans: "Inter", "Hind Siliguri", system-ui, -apple-system, sans-serif;
   --font-sans: "Inter", "Hind Siliguri", system-ui, -apple-system, sans-serif;
   accent-color: var(--brand);
 }
@@ -133,7 +293,8 @@ a {
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
@@ -147,6 +308,56 @@ select {
   max-width: 1080px;
   margin: 0 auto;
   padding: 0 20px 64px;
+}
+
+.page-shell.wide {
+  max-width: 1200px;
+}
+
+/* Editorial annotation highlights (WCAG AA contrast + distinct underline styles) */
+mark.hl {
+  color: var(--ink);
+  border-radius: 3px;
+  padding: 0.04em 0.14em;
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+mark.hl-data_stat {
+  background-color: var(--hl-data-bg);
+  text-decoration-color: var(--hl-data-line);
+  text-decoration-style: solid;
+}
+
+mark.hl-policy_concept {
+  background-color: var(--hl-policy-bg);
+  text-decoration-color: var(--hl-policy-line);
+  text-decoration-style: solid;
+}
+
+mark.hl-argument_quote {
+  background-color: var(--hl-arg-bg);
+  text-decoration-color: var(--hl-arg-line);
+  text-decoration-style: dashed;
+}
+
+mark.hl-vocabulary {
+  background-color: var(--hl-vocab-bg);
+  text-decoration-color: var(--hl-vocab-line);
+  text-decoration-style: dotted;
+}
+
+mark.hl-note {
+  background-color: var(--hl-note-bg);
+  text-decoration-color: var(--hl-note-line);
+  text-decoration-style: solid;
+}
+
+mark.hl.pulse {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 
 /* Native <dialog> modal scroll containment & backdrop styling */

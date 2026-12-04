@@ -12,6 +12,7 @@ Runs identically in **Local Interactive Mode** (`127.0.0.1:8000` with live Refre
 - **Explainable 0–100 Importance Score:** Combines Outlet Breadth (`35%`), Perspective & Bilingual Spread (`20%`), Front-Page Prominence (`20%`), Recency & Burst Velocity (`15%`), and Impact (`10%`), plus deterministic Blindspot detection.
 - **Quota-Lean Multi-Model Cascade:** SQLite cluster-hash caching skips unchanged stories across runs, `model_cooldowns` skip rate-limited models without wasting calls, and batches advance automatically through `gemini-4-neon` → `gemini-4-hydrogen` → `gemini-3.8-flash` / `3.7` / `3.6` / `3.5` → `gemma-4-31b-it` / `26b-a4b-it` → `gemini-3.5-flash-lite` / `3.1-flash-lite` → `--no-llm`.
 - **Bilingual Editorial Dashboard:** Svelte 5 + Vite UI with instant `EN | বাংলা` toggle, light/dark color-scheme support, perspective coverage bars, native source headlines drawer, and portal sync diagnostics modal.
+- **BCS Editorial Reader & Essay Annotation Studio:** Full-text reader and paragraph-anchored annotation workspace covering 11 Bangladesh and international opinion/policy feeds (`config/editorials.yaml`), 6 BCS essay domain themes, manual/URL article import, and Markdown notebook export (`bcs-essay-notebook.md`).
 
 ## Quick Start (Local Mode)
 
@@ -42,8 +43,24 @@ uv --directory backend run bdnews sources check --config ../config/sources.yaml 
 uv --directory backend run bdnews run --config ../config/sources.yaml --db ../data/news.db --export ../web/dist/data
 
 # Serve locally on http://127.0.0.1:8000 (use --auto-refresh-minutes 180 for background polling)
-uv --directory backend run bdnews serve --config ../config/sources.yaml --db ../data/news.db --export ../web/dist/data --static-dir ../web/dist
+uv --directory backend run bdnews serve --config ../config/sources.yaml --db ../data/news.db --export ../web/dist/data --static-dir ../web/dist --editorials-config ../config/editorials.yaml --editorials-db ../data/editorials.db
 ```
+
+### 4. BCS Editorial Reader & Essay Annotation Studio
+```bash
+# Dry-check editorial source reachability and extraction counts
+uv --directory backend run bdnews editorials check --config ../config/editorials.yaml
+
+# Fetch and store full-text editorials into SQLite (data/editorials.db)
+uv --directory backend run bdnews editorials fetch --config ../config/editorials.yaml --db ../data/editorials.db
+
+# Grade all stored editorials (0-100 BCS marks, Priority Tiers, Author Type, Analytical Mode)
+uv --directory backend run bdnews editorials grade --db ../data/editorials.db --sources-config ../config/sources.yaml
+```
+
+Each editorial receives a **0–100 BCS Score** (`Relevance & Strategic Impact /35`, `Analytical Depth /30`, `Author Authority /15`, `Essay Craft /20`), a priority label (**Must Read** / **High Value** / **Worth Reading** / **Skim Later**), author classification, analytical mode, and BCS paper fit tags via an instant offline heuristic baseline upgraded by cached batched Gemini grading when `GEMINI_API_KEY` is configured.
+
+Edit `config/editorials.yaml` to customize extraction thresholds (`settings`), BCS essay domains and keywords (`themes`), or Bangladesh/international opinion feeds (`sources`).
 
 ## GitHub Pages Deployment (Zero-Cost Static Mode)
 
