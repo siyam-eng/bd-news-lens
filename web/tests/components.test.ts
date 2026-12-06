@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../src/App.svelte";
+import { resetAuthState } from "../src/lib/auth";
 import type { DigestV1 } from "../src/lib/types";
 
 function sampleDigest(llmMode: DigestV1["llm_mode"] = "full"): DigestV1 {
@@ -98,6 +99,7 @@ function sampleDigest(llmMode: DigestV1["llm_mode"] = "full"): DigestV1 {
 describe("App dual-mode, language toggle, and no_llm degradation", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    resetAuthState();
     localStorage.clear();
   });
 

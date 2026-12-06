@@ -1,3 +1,4 @@
+import { getAuthHeaders, getAuthState, onAuthBoundary } from "./auth";
 import {
   deriveEditorialMetrics,
   normalizeEditorialParagraph,
@@ -6,6 +7,7 @@ import {
 } from "./editorialText";
 import type {
   AnnotationListResponse,
+  BcsThemeMeta,
   CreateAnnotationInput,
   CreateManualEditorialInput,
   EditorialAnnotation,
@@ -21,6 +23,17 @@ import type {
   UpdateAnnotationInput,
   UpdateEditorialInput,
 } from "./editorialTypes";
+import {
+  createVisitorAnnotation,
+  deleteVisitorAnnotation,
+  getVisitorArticleAnnotations,
+  getVisitorArticleStudyState,
+  listVisitorNotebookAnnotations,
+  renderNotebookMarkdownClient,
+  setVisitorStudyState,
+  triggerMarkdownDownload,
+  updateVisitorAnnotation,
+} from "./visitorStore";
 
 export const META_TTL_MS = 30_000;
 export const ARTICLE_CACHE_LIMIT = 40;
@@ -52,6 +65,9 @@ export interface EditorialTransport {
   buildExportMarkdownUrl(
     params?: Pick<ListAnnotationsParams, "theme" | "note_type" | "q">
   ): string;
+  exportNotebookMarkdown?(
+    params?: Pick<ListAnnotationsParams, "theme" | "note_type" | "q">
+  ): Promise<string>;
 }
 
 export interface SessionOptimisticState {
@@ -118,11 +134,14 @@ export function createHttpEditorialTransport(
     init?: RequestInit,
     fallback = "Request failed"
   ): Promise<T> {
+    const authHeaders = await getAuthHeaders({
+      Accept: "application/json",
+      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+    });
     const resp = await fetchImpl(url, {
       ...init,
       headers: {
-        Accept: "application/json",
-        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...authHeaders,
         ...init?.headers,
       },
     });
@@ -185,7 +204,7 @@ export function createHttpEditorialTransport(
     async refreshEditorials() {
       const resp = await fetchImpl("./api/editorials/refresh", {
         method: "POST",
-        headers: { Accept: "application/json" },
+        headers: await getAuthHeaders({ Accept: "application/json" }),
       });
       if (resp.status === 409) {
         return { started: false, conflict: true };
@@ -199,10 +218,10 @@ export function createHttpEditorialTransport(
     async triggerGrading(input?: { force_regrade?: boolean; max_articles?: number }) {
       const resp = await fetchImpl("./api/editorials/grade", {
         method: "POST",
-        headers: {
+        headers: await getAuthHeaders({
           Accept: "application/json",
           "Content-Type": "application/json",
-        },
+        }),
         body: JSON.stringify(input ?? {}),
       });
       if (resp.status === 409) {
@@ -241,7 +260,7 @@ export function createHttpEditorialTransport(
     async deleteEditorial(articleId: string) {
       const resp = await fetchImpl(`./api/editorials/${encodeURIComponent(articleId)}`, {
         method: "DELETE",
-        headers: { Accept: "application/json" },
+        headers: await getAuthHeaders({ Accept: "application/json" }),
       });
       if (!resp.ok) {
         throw new Error(await extractErrorMessage(resp, "Failed to delete editorial"));
@@ -284,7 +303,7 @@ export function createHttpEditorialTransport(
     async deleteAnnotation(annotationId: string) {
       const resp = await fetchImpl(`./api/annotations/${encodeURIComponent(annotationId)}`, {
         method: "DELETE",
-        headers: { Accept: "application/json" },
+        headers: await getAuthHeaders({ Accept: "application/json" }),
       });
       if (!resp.ok) {
         throw new Error(await extractErrorMessage(resp, "Failed to delete annotation"));
@@ -298,6 +317,23 @@ export function createHttpEditorialTransport(
         q: params?.q,
       });
       return `./api/annotations/export.md${qs}`;
+    },
+
+    async exportNotebookMarkdown(
+      params?: Pick<ListAnnotationsParams, "theme" | "note_type" | "q">
+    ) {
+      const qs = buildQuery({
+        theme: params?.theme,
+        note_type: params?.note_type,
+        q: params?.q,
+      });
+      const resp = await fetchImpl(`./api/annotations/export.md${qs}`, {
+        headers: await getAuthHeaders({ Accept: "text/markdown, text/plain" }),
+      });
+      if (!resp.ok) {
+        throw new Error(await extractErrorMessage(resp, "Failed to export notebook"));
+      }
+      return resp.text();
     },
   };
 }
@@ -965,6 +1001,10 @@ export interface EditorialSession {
   buildExportMarkdownUrl(
     params?: Pick<ListAnnotationsParams, "theme" | "note_type" | "q">
   ): string;
+  exportNotebookMarkdown(
+    params: ListAnnotationsParams | undefined,
+    themes: BcsThemeMeta[]
+  ): Promise<void>;
 
   refreshEditorials(): Promise<{ started: boolean; conflict?: boolean }>;
   triggerGrading(input?: {
@@ -1025,6 +1065,34 @@ export function createEditorialSession(
   let cachedMetaAt = 0;
   let inFlightMeta: Promise<EditorialsMeta> | null = null;
 
+  function isVisitorLocalMode(): boolean {
+    const auth = getAuthState();
+    return auth.ready && !auth.isAuthenticated;
+  }
+
+  function overlayVisitorSummary(summary: EditorialArticleSummary): EditorialArticleSummary {
+    const localState = getVisitorArticleStudyState(summary.id);
+    const localAnnCount = getVisitorArticleAnnotations(summary.id).length;
+    return {
+      ...summary,
+      is_read: localState?.is_read ?? false,
+      is_bookmarked: localState?.is_bookmarked ?? false,
+      annotation_count: localAnnCount,
+    };
+  }
+
+  function overlayVisitorDetail(detail: EditorialArticleDetail): EditorialArticleDetail {
+    const localState = getVisitorArticleStudyState(detail.id);
+    const localAnns = getVisitorArticleAnnotations(detail.id);
+    return {
+      ...detail,
+      is_read: localState?.is_read ?? false,
+      is_bookmarked: localState?.is_bookmarked ?? false,
+      annotations: localAnns,
+      annotation_count: localAnns.length,
+    };
+  }
+
   const articleCache = new Map<string, EditorialArticleDetail>();
   const inFlightArticles = new Map<string, Promise<EditorialArticleDetail>>();
   const feedCache = new Map<string, EditorialListResponse>();
@@ -1075,6 +1143,7 @@ export function createEditorialSession(
   >();
   const pendingArticleDeleteCounts = new Map<string, number>();
   const deletedArticleIds = new Set<string>();
+  const pendingReadValues = new Map<string, { rev: number; isRead: boolean }>();
 
   let syncSavedTimer: ReturnType<typeof setTimeout> | null = null;
   let tempSeq = 1;
@@ -1369,6 +1438,7 @@ export function createEditorialSession(
         if (deletedArticleIds.has(id)) {
           throw new Error("Editorial was deleted");
         }
+        const effectiveDetail = isVisitorLocalMode() ? overlayVisitorDetail(detail) : detail;
         const currentEpoch = articleMutationEpoch.get(id) ?? 0;
         if (
           currentEpoch !== startEpoch ||
@@ -1382,18 +1452,18 @@ export function createEditorialSession(
           const summary = findFeedSummary(id);
           if (summary) {
             return {
-              ...detail,
+              ...effectiveDetail,
               is_read: summary.is_read,
               is_bookmarked: summary.is_bookmarked,
               themes: summary.themes,
               annotation_count: summary.annotation_count,
             };
           }
-          return detail;
+          return effectiveDetail;
         }
-        setCachedArticleInternal(detail);
+        setCachedArticleInternal(effectiveDetail);
         emit();
-        return detail;
+        return effectiveDetail;
       })
       .finally(() => {
         if (inFlightArticles.get(id) === req) {
@@ -1417,6 +1487,15 @@ export function createEditorialSession(
     void getArticle(id).catch(() => {
       // Silent background prefetch failure — explicit open surfaces real errors.
     });
+  }
+
+  function parseFeedCacheStatusFilter(key: string): string | null {
+    try {
+      const parsed = JSON.parse(key) as { statusFilter?: unknown };
+      return typeof parsed?.statusFilter === "string" ? parsed.statusFilter : null;
+    } catch {
+      return null;
+    }
   }
 
   function buildFeedCacheKey(fields: FeedCacheKeyFields): string {
@@ -1453,15 +1532,66 @@ export function createEditorialSession(
     cacheKey: string,
     options?: { appendTo?: EditorialArticleSummary[] }
   ): Promise<EditorialListResponse> {
+    if (isVisitorLocalMode()) {
+      const hasLocalStatusFilter = params.unread !== undefined || params.bookmarked !== undefined;
+      const fetchParams: ListEditorialsParams = hasLocalStatusFilter
+        ? {
+            ...params,
+            unread: undefined,
+            bookmarked: undefined,
+            limit: Math.max(params.limit ?? 50, 200),
+            offset: 0,
+          }
+        : params;
+      const resp = await transport.listEditorials(fetchParams);
+      const overlaid = resp.articles
+        .filter((art) => !deletedArticleIds.has(art.id))
+        .map((art) => overlayVisitorSummary(art));
+      const filtered = overlaid.filter((art) => {
+        if (params.unread === true && art.is_read) return false;
+        if (params.unread === false && !art.is_read) return false;
+        if (params.bookmarked === true && !art.is_bookmarked) return false;
+        if (params.bookmarked === false && art.is_bookmarked) return false;
+        return true;
+      });
+      const entry: EditorialListResponse = hasLocalStatusFilter
+        ? {
+            total: filtered.length,
+            articles: filtered.slice(params.offset ?? 0, (params.offset ?? 0) + (params.limit ?? 50)),
+          }
+        : {
+            total: Math.max(0, resp.total - (resp.articles.length - filtered.length)),
+            articles: options?.appendTo
+              ? [
+                  ...options.appendTo.filter((art) => !deletedArticleIds.has(art.id)),
+                  ...filtered,
+                ]
+              : filtered,
+          };
+      touchLru(feedCache, cacheKey, entry, FEED_CACHE_LIMIT);
+      emit();
+      return entry;
+    }
+
     const resp = await transport.listEditorials(params);
-    const filteredRespArticles = resp.articles.filter((art) => !deletedArticleIds.has(art.id));
-    const removedCount = resp.articles.length - filteredRespArticles.length;
+    const nonDeleted = resp.articles.filter((art) => !deletedArticleIds.has(art.id));
+    const reconciled = nonDeleted.map((art) => {
+      const pending = pendingReadValues.get(art.id);
+      return pending ? { ...art, is_read: pending.isRead } : art;
+    });
+    const statusFiltered =
+      params.unread === true
+        ? reconciled.filter((art) => !art.is_read)
+        : params.unread === false
+          ? reconciled.filter((art) => art.is_read)
+          : reconciled;
+    const removedCount = resp.articles.length - statusFiltered.length;
     const nextArticles = options?.appendTo
       ? [
           ...options.appendTo.filter((art) => !deletedArticleIds.has(art.id)),
-          ...filteredRespArticles,
+          ...statusFiltered,
         ]
-      : filteredRespArticles;
+      : statusFiltered;
     const entry: EditorialListResponse = {
       total: Math.max(0, resp.total - removedCount),
       articles: nextArticles,
@@ -1510,6 +1640,13 @@ export function createEditorialSession(
     params: ListAnnotationsParams,
     cacheKey: string
   ): Promise<NotebookAnnotationItem[]> {
+    if (isVisitorLocalMode()) {
+      const localItems = listVisitorNotebookAnnotations(params);
+      touchLru(notebookCache, cacheKey, localItems, NOTEBOOK_CACHE_LIMIT);
+      emit();
+      return localItems;
+    }
+
     const loadSeq = notebookLoadSeqCounter++;
     const loadState = {
       deletedIds: new Set<string>(),
@@ -1566,6 +1703,31 @@ export function createEditorialSession(
     params?: Pick<ListAnnotationsParams, "theme" | "note_type" | "q">
   ): string {
     return transport.buildExportMarkdownUrl(params);
+  }
+
+  async function exportNotebookMarkdown(
+    params: ListAnnotationsParams | undefined,
+    themes: BcsThemeMeta[]
+  ): Promise<void> {
+    if (isVisitorLocalMode()) {
+      const items = listVisitorNotebookAnnotations(params);
+      const md = renderNotebookMarkdownClient(items, themes);
+      triggerMarkdownDownload(md);
+      return;
+    }
+    const cleanParams = {
+      theme: params?.theme && params.theme !== "untagged" ? params.theme : undefined,
+      note_type: params?.note_type,
+      q: params?.q,
+    };
+    if (transport.exportNotebookMarkdown) {
+      const md = await transport.exportNotebookMarkdown(cleanParams);
+      triggerMarkdownDownload(md);
+      return;
+    }
+    const resp = await transport.listAnnotations(cleanParams);
+    const md = renderNotebookMarkdownClient(resp.annotations, themes);
+    triggerMarkdownDownload(md);
   }
 
   function refreshEditorials(): Promise<{ started: boolean; conflict?: boolean }> {
@@ -1652,8 +1814,81 @@ export function createEditorialSession(
     const rev = (optimistic.readRevs.get(articleId) ?? 0) + 1;
     optimistic.readRevs.set(articleId, rev);
 
+    if (isVisitorLocalMode()) {
+      setVisitorStudyState(articleId, { is_read: nextRead });
+      patchCachedArticleSummaryInternal(articleId, { is_read: nextRead });
+      for (const [key, entry] of feedCache.entries()) {
+        const statusFilter = parseFeedCacheStatusFilter(key);
+        if (statusFilter === "unread" && nextRead) {
+          const filtered = entry.articles.filter((art) => art.id !== articleId);
+          feedCache.set(key, {
+            total: Math.max(0, entry.total - (entry.articles.length - filtered.length)),
+            articles: filtered,
+          });
+        } else if (statusFilter === "read" && !nextRead) {
+          const filtered = entry.articles.filter((art) => art.id !== articleId);
+          feedCache.set(key, {
+            total: Math.max(0, entry.total - (entry.articles.length - filtered.length)),
+            articles: filtered,
+          });
+        } else if (statusFilter === "unread" || statusFilter === "read") {
+          feedCache.delete(key);
+        }
+      }
+      optimistic.readRevs.delete(articleId);
+      emit();
+      return { ok: true, data: articleCache.get(articleId) };
+    }
+
+    const statusSnapshots = new Map<string, EditorialListResponse>();
+    const touchedStatusKeys = new Set<string>();
+    for (const [key, entry] of feedCache.entries()) {
+      const statusFilter = parseFeedCacheStatusFilter(key);
+      if (statusFilter === "unread" || statusFilter === "read") {
+        statusSnapshots.set(key, {
+          total: entry.total,
+          articles: [...entry.articles],
+        });
+      }
+    }
+
+    pendingReadValues.set(articleId, { rev, isRead: nextRead });
     beginArticleMutation(articleId);
     patchCachedArticleSummaryInternal(articleId, { is_read: nextRead });
+
+    for (const [key, entry] of feedCache.entries()) {
+      const statusFilter = parseFeedCacheStatusFilter(key);
+      if (statusFilter === "unread") {
+        if (nextRead) {
+          const filtered = entry.articles.filter((art) => art.id !== articleId);
+          if (filtered.length !== entry.articles.length) {
+            touchedStatusKeys.add(key);
+            feedCache.set(key, {
+              total: Math.max(0, entry.total - (entry.articles.length - filtered.length)),
+              articles: filtered,
+            });
+          }
+        } else {
+          touchedStatusKeys.add(key);
+          feedCache.delete(key);
+        }
+      } else if (statusFilter === "read") {
+        if (!nextRead) {
+          const filtered = entry.articles.filter((art) => art.id !== articleId);
+          if (filtered.length !== entry.articles.length) {
+            touchedStatusKeys.add(key);
+            feedCache.set(key, {
+              total: Math.max(0, entry.total - (entry.articles.length - filtered.length)),
+              articles: filtered,
+            });
+          }
+        } else {
+          touchedStatusKeys.add(key);
+          feedCache.delete(key);
+        }
+      }
+    }
+
     beginSync();
 
     try {
@@ -1676,9 +1911,18 @@ export function createEditorialSession(
         return { ok: false, stale: true, error: msg };
       }
       patchCachedArticleSummaryInternal(articleId, { is_read: prevRead });
+      for (const key of touchedStatusKeys) {
+        const snapshot = statusSnapshots.get(key);
+        if (snapshot) {
+          feedCache.set(key, snapshot);
+        }
+      }
       emit();
       return { ok: false, stale: false, error: msg };
     } finally {
+      if (pendingReadValues.get(articleId)?.rev === rev) {
+        pendingReadValues.delete(articleId);
+      }
       endArticleMutation(articleId);
       endSync();
     }
@@ -1698,6 +1942,27 @@ export function createEditorialSession(
       return { ok: false, error: "Editorial not loaded" };
     }
     const nextBookmarked = !prevBookmarked;
+    if (isVisitorLocalMode()) {
+      setVisitorStudyState(articleId, { is_bookmarked: nextBookmarked });
+      patchCachedArticleSummaryInternal(articleId, { is_bookmarked: nextBookmarked });
+      for (const [key, entry] of feedCache.entries()) {
+        const statusFilter = parseFeedCacheStatusFilter(key);
+        if (statusFilter === "bookmarked") {
+          if (!nextBookmarked) {
+            const filtered = entry.articles.filter((art) => art.id !== articleId);
+            feedCache.set(key, {
+              total: Math.max(0, entry.total - (entry.articles.length - filtered.length)),
+              articles: filtered,
+            });
+          } else {
+            feedCache.delete(key);
+          }
+        }
+      }
+      emit();
+      return { ok: true, data: articleCache.get(articleId) };
+    }
+
     const rev = (optimistic.bookmarkRevs.get(articleId) ?? 0) + 1;
     optimistic.bookmarkRevs.set(articleId, rev);
 
@@ -1991,6 +2256,36 @@ export function createEditorialSession(
 
   function createAnnotation(input: CreateAnnotationInput): CreateAnnotationHandle {
     const targetArticleId = input.article_id;
+    if (isVisitorLocalMode()) {
+      const cachedArticle = articleCache.get(targetArticleId);
+      const summary = findFeedSummary(targetArticleId);
+      const created = createVisitorAnnotation(
+        input,
+        cachedArticle ?? summary ?? undefined
+      );
+      if (cachedArticle) {
+        const nextAnnotations = [...cachedArticle.annotations, created];
+        setCachedArticleInternal({
+          ...cachedArticle,
+          annotations: nextAnnotations,
+          annotation_count: nextAnnotations.length,
+        });
+        patchCachedArticleSummaryInternal(targetArticleId, {
+          annotation_count: nextAnnotations.length,
+        });
+      } else if (summary) {
+        patchCachedArticleSummaryInternal(targetArticleId, {
+          annotation_count: summary.annotation_count + 1,
+        });
+      }
+      notebookCache.clear();
+      emit();
+      return {
+        tempId: created.id,
+        promise: Promise.resolve({ ok: true, tempId: created.id, data: created }),
+      };
+    }
+
     const tempId = `temp_${Date.now().toString(36)}_${tempSeq++}_${Math.random()
       .toString(36)
       .slice(2, 6)}`;
@@ -2294,6 +2589,12 @@ export function createEditorialSession(
         item.id === annotationId || item.id === resolvedId ? optimisticAnn : item
       ),
     });
+    if (isVisitorLocalMode()) {
+      const updated = updateVisitorAnnotation(annotationId, input);
+      notebookCache.clear();
+      emit();
+      return { ok: true, data: updated ?? optimisticAnn };
+    }
     notebookCache.clear();
     emit();
 
@@ -2451,6 +2752,11 @@ export function createEditorialSession(
       });
     }
     notebookCache.clear();
+    if (isVisitorLocalMode()) {
+      deleteVisitorAnnotation(annotationId);
+      emit();
+      return { ok: true };
+    }
     emit();
 
     if (optimistic.pendingCreates.has(annotationId)) {
@@ -2579,6 +2885,27 @@ export function createEditorialSession(
       note_body: input.note_body ?? snapshot.note_body,
       updated_at: new Date().toISOString(),
     };
+
+    if (isVisitorLocalMode()) {
+      const updated = updateVisitorAnnotation(annotationId, input) ?? optimisticItem;
+      const currentNb = notebookCache.get(cacheKey) ?? fallbackItems ?? [];
+      touchLru(
+        notebookCache,
+        cacheKey,
+        currentNb.map((item) => (item.id === annotationId ? updated : item)),
+        NOTEBOOK_CACHE_LIMIT
+      );
+      if (currentArticle) {
+        setCachedArticleInternal({
+          ...currentArticle,
+          annotations: currentArticle.annotations.map((ann) =>
+            ann.id === annotationId ? updated : ann
+          ),
+        });
+      }
+      emit();
+      return { ok: true, data: updated };
+    }
 
     const rev = (annotationUpdateRevs.get(annotationId) ?? 0) + 1;
     annotationUpdateRevs.set(annotationId, rev);
@@ -2868,6 +3195,12 @@ export function createEditorialSession(
       }
     }
 
+    if (isVisitorLocalMode()) {
+      deleteVisitorAnnotation(annotationId);
+      emit();
+      return { ok: true };
+    }
+
     let pendingDeleteReleased = false;
     const releasePendingDelete = () => {
       if (!pendingDeleteReleased) {
@@ -3000,6 +3333,7 @@ export function createEditorialSession(
     pendingAnnotationUpdates.clear();
     pendingArticleDeleteCounts.clear();
     deletedArticleIds.clear();
+    pendingReadValues.clear();
 
     if (!options.keepListeners) {
       listeners.clear();
@@ -3048,6 +3382,7 @@ export function createEditorialSession(
     loadNotebook,
     invalidateNotebookCaches,
     buildExportMarkdownUrl,
+    exportNotebookMarkdown,
 
     refreshEditorials,
     triggerGrading,
@@ -3074,6 +3409,10 @@ export function createEditorialSession(
 }
 
 let activeSession: EditorialSession = createEditorialSession();
+
+onAuthBoundary(() => {
+  activeSession.clearCaches({ keepListeners: true });
+});
 
 export function getEditorialSession(): EditorialSession {
   return activeSession;

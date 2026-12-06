@@ -509,12 +509,20 @@ def copy_sqlite_table(
     if src_table is None:
         return (0, _read_pg_count(pg_conn, spec.name))
 
-    col_list = ", ".join(spec.columns)
+    available_cols = {
+        str(row[1])
+        for row in src_conn.execute(f"PRAGMA table_info({src_table})").fetchall()
+    }
+    copy_cols = tuple(col for col in spec.columns if col in available_cols)
+    if not copy_cols:
+        return (0, _read_pg_count(pg_conn, spec.name))
+
+    col_list = ", ".join(copy_cols)
     src_rows = src_conn.execute(f"SELECT {col_list} FROM {src_table}").fetchall()
     if not src_rows:
         return (0, _read_pg_count(pg_conn, spec.name))
 
-    placeholders = ", ".join("%s" for _ in spec.columns)
+    placeholders = ", ".join("%s" for _ in copy_cols)
     conflict_target = ", ".join(spec.conflict_cols)
     conflict_clause = (
         f"ON CONFLICT ({conflict_target}) DO UPDATE SET {spec.on_conflict_update}"
@@ -524,7 +532,7 @@ def copy_sqlite_table(
     insert_sql = f"INSERT INTO {spec.name} ({col_list}) VALUES ({placeholders}) {conflict_clause}"
 
     batch_params = [
-        _extract_sqlite_row_values(row, spec.columns, spec.byte_cols)
+        _extract_sqlite_row_values(row, copy_cols, spec.byte_cols)
         for row in src_rows
     ]
     before_count = _read_pg_count(pg_conn, spec.name)

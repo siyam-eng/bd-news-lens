@@ -5,17 +5,19 @@
     BcsThemeMeta,
     EditorialArticleDetail,
     EditorialScope,
+    EditorialVisibility,
     ImportUrlPreview,
   } from "../../lib/editorialTypes";
 
   interface Props {
     open: boolean;
     themes: BcsThemeMeta[];
+    isAdmin?: boolean;
     onClose: () => void;
     onSaved: (article: EditorialArticleDetail) => void;
   }
 
-  let { open, themes, onClose, onSaved }: Props = $props();
+  let { open, themes, isAdmin = true, onClose, onSaved }: Props = $props();
 
   let dialogEl: HTMLDialogElement | undefined = $state();
   let pasteTitleEl: HTMLInputElement | undefined = $state();
@@ -31,6 +33,7 @@
   let pasteAuthor = $state("");
   let pasteThemes: string[] = $state([]);
   let pasteBody = $state("");
+  let pasteVisibility: EditorialVisibility = $state("shared");
 
   // Import URL state
   let urlInput = $state("");
@@ -41,6 +44,7 @@
   let previewAuthor = $state("");
   let previewThemes: string[] = $state([]);
   let previewBody = $state("");
+  let previewVisibility: EditorialVisibility = $state("shared");
 
   let fetchingPreview = $state(false);
   let saving = $state(false);
@@ -59,6 +63,7 @@
     pasteAuthor = "";
     pasteThemes = [];
     pasteBody = "";
+    pasteVisibility = isAdmin ? "shared" : "personal";
 
     urlInput = "";
     preview = null;
@@ -68,6 +73,7 @@
     previewAuthor = "";
     previewThemes = [];
     previewBody = "";
+    previewVisibility = isAdmin ? "shared" : "personal";
 
     fetchingPreview = false;
     saving = false;
@@ -184,6 +190,7 @@
         author: pasteAuthor.trim() || null,
         body_text: bodyText,
         themes: pasteThemes,
+        visibility: isAdmin ? pasteVisibility : "personal",
       });
       if (seq !== modalSessionSeq || !open) return;
       onSaved(saved);
@@ -265,6 +272,7 @@
             published_at: preview.published_at,
             body_text: bodyText,
             themes: previewThemes,
+            visibility: isAdmin ? previewVisibility : "personal",
           })
         : await session.importEditorialUrl({
             url: preview.url,
@@ -272,6 +280,7 @@
             source_name: sourceName,
             themes: previewThemes,
             save: true,
+            visibility: isAdmin ? previewVisibility : "personal",
           });
 
       if (seq !== modalSessionSeq || !open) return;
@@ -420,6 +429,20 @@
           ></textarea>
         </label>
 
+        {#if isAdmin}
+          <label class="field">
+            <span class="field-label">Visibility</span>
+            <select class="field-input" bind:value={pasteVisibility}>
+              <option value="shared">Shared (public feed)</option>
+              <option value="personal">Personal (only visible to me)</option>
+            </select>
+          </label>
+        {:else}
+          <p class="visibility-hint">
+            Saved to your <strong>Personal Editorials</strong> (private to you).
+          </p>
+        {/if}
+
         <div class="modal-actions">
           <button type="button" class="btn-secondary" onclick={onClose} disabled={saving}>
             Cancel
@@ -506,6 +529,20 @@
             <span class="field-label">Extracted Text (editable) *</span>
             <textarea class="field-textarea" rows={7} bind:value={previewBody} required></textarea>
           </label>
+
+          {#if isAdmin}
+            <label class="field">
+              <span class="field-label">Visibility</span>
+              <select class="field-input" bind:value={previewVisibility}>
+                <option value="shared">Shared (public feed)</option>
+                <option value="personal">Personal (only visible to me)</option>
+              </select>
+            </label>
+          {:else}
+            <p class="visibility-hint">
+              Saved to your <strong>Personal Editorials</strong> (private to you).
+            </p>
+          {/if}
 
           <div class="modal-actions">
             <button type="button" class="btn-secondary" onclick={onClose} disabled={saving}>
@@ -717,5 +754,13 @@
   .btn-secondary:disabled {
     opacity: 0.6;
     cursor: not-allowed;
+  }
+  .visibility-hint {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--brand-soft);
+    color: var(--ink);
+    font-size: 0.84rem;
   }
 </style>

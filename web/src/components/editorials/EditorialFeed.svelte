@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { getEditorialSession } from "../../lib/editorialSession";
+  import { hasVisitorLocalData } from "../../lib/visitorStore";
   import {
     ANALYTICAL_MODE_META,
     ANALYTICAL_MODE_ORDER,
@@ -25,10 +26,20 @@
   import ImportEditorialModal from "./ImportEditorialModal.svelte";
 
   interface Props {
+    isAdmin?: boolean;
+    isAuthenticated?: boolean;
+    onOpenAuth?: (mode: "signin" | "signup") => void;
     onSelectArticle: (articleId: string) => void;
   }
 
-  let { onSelectArticle }: Props = $props();
+  let {
+    isAdmin = true,
+    isAuthenticated = true,
+    onOpenAuth = () => {},
+    onSelectArticle,
+  }: Props = $props();
+
+  let visitorHasLocalData = $state(false);
 
   const PAGE_SIZE = 30;
 
@@ -45,12 +56,13 @@
   const session = getEditorialSession();
 
   const FILTERS_STORAGE_KEY = "bdnews-editorial-filters";
+  const FEED_SCROLL_STORAGE_KEY = "bdnews-editorial-feed-scroll";
 
   interface SavedEditorialFilters {
     scope: "all" | EditorialScope;
     theme: string;
     sourceId: string;
-    statusFilter: "all" | "unread" | "bookmarked";
+    statusFilter: "all" | "unread" | "read" | "bookmarked";
     priority: "all" | PriorityTier;
     authorType: "all" | AuthorType;
     analyticalMode: "all" | AnalyticalMode;
@@ -84,7 +96,9 @@
         theme: typeof parsed.theme === "string" && parsed.theme ? parsed.theme : "all",
         sourceId: typeof parsed.sourceId === "string" && parsed.sourceId ? parsed.sourceId : "all",
         statusFilter:
-          parsed.statusFilter === "unread" || parsed.statusFilter === "bookmarked"
+          parsed.statusFilter === "unread" ||
+          parsed.statusFilter === "read" ||
+          parsed.statusFilter === "bookmarked"
             ? parsed.statusFilter
             : "all",
         priority:
@@ -137,7 +151,7 @@
   let scope: "all" | EditorialScope = $state(initialFilters.scope);
   let theme = $state(initialFilters.theme);
   let sourceId = $state(initialFilters.sourceId);
-  let statusFilter: "all" | "unread" | "bookmarked" = $state(initialFilters.statusFilter);
+  let statusFilter: "all" | "unread" | "read" | "bookmarked" = $state(initialFilters.statusFilter);
   let priority: "all" | PriorityTier = $state(initialFilters.priority);
   let authorType: "all" | AuthorType = $state(initialFilters.authorType);
   let analyticalMode: "all" | AnalyticalMode = $state(initialFilters.analyticalMode);
@@ -148,6 +162,8 @@
   let requestSeq = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let feedScrollTimer: ReturnType<typeof setTimeout> | null = null;
+  let scrollRestored = false;
   let destroyed = false;
 
   let themes = $derived<BcsThemeMeta[]>(meta?.themes ?? []);
@@ -178,7 +194,7 @@
       scope: scope === "all" ? undefined : scope,
       theme: theme === "all" ? undefined : theme,
       source_id: sourceId === "all" ? undefined : sourceId,
-      unread: statusFilter === "unread" ? true : undefined,
+      unread: statusFilter === "unread" ? true : statusFilter === "read" ? false : undefined,
       bookmarked: statusFilter === "bookmarked" ? true : undefined,
       priority: priority === "all" ? undefined : priority,
       author_type: authorType === "all" ? undefined : authorType,
@@ -206,6 +222,47 @@
     });
   }
 
+  function saveFeedScrollNow() {
+    if (typeof window === "undefined") return;
+    try {
+      sessionStorage.setItem(
+        FEED_SCROLL_STORAGE_KEY,
+        String(Math.round(window.scrollY || 0))
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function clearSavedFeedScroll() {
+    try {
+      sessionStorage.removeItem(FEED_SCROLL_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  async function restoreFeedScrollOnce() {
+    if (scrollRestored || destroyed) return;
+    scrollRestored = true;
+    await tick();
+    if (destroyed || typeof window === "undefined" || typeof window.scrollTo !== "function") {
+      return;
+    }
+    try {
+      const raw = sessionStorage.getItem(FEED_SCROLL_STORAGE_KEY);
+      const y = raw ? Number(raw) : 0;
+      window.scrollTo({ top: Number.isFinite(y) && y > 0 ? y : 0 });
+    } catch {
+      window.scrollTo({ top: 0 });
+    }
+  }
+
+  function handleSelectArticle(id: string) {
+    saveFeedScrollNow();
+    onSelectArticle(id);
+  }
+
   async function loadArticles(reset = true) {
     const seq = ++requestSeq;
     const cacheKey = buildFeedCacheKey();
@@ -218,6 +275,7 @@
         total = cached.total;
         loading = false;
         refreshingList = true;
+        void restoreFeedScrollOnce();
       } else if (articles.length > 0) {
         refreshingList = true;
       } else {
@@ -243,6 +301,9 @@
         loading = false;
         refreshingList = false;
         loadingMore = false;
+        if (reset) {
+          void restoreFeedScrollOnce();
+        }
       }
     }
   }
@@ -327,6 +388,7 @@
   }
 
   function applyFilterChange() {
+    clearSavedFeedScroll();
     persistFilters();
     void loadArticles(true);
   }
@@ -351,6 +413,7 @@
   }
 
   function resetFilters() {
+    clearSavedFeedScroll();
     scope = "all";
     theme = "all";
     sourceId = "all";
@@ -394,6 +457,7 @@
     }
     const unsubscribe = session.subscribe(() => {
       if (destroyed) return;
+      visitorHasLocalData = !isAuthenticated && hasVisitorLocalData();
       const latestMeta = session.getCachedMeta();
       if (latestMeta) {
         meta = latestMeta;
@@ -404,7 +468,17 @@
         total = cached.total;
       }
     });
+    const onScroll = () => {
+      if (!scrollRestored) return;
+      if (feedScrollTimer !== null) clearTimeout(feedScrollTimer);
+      feedScrollTimer = setTimeout(() => {
+        saveFeedScrollNow();
+      }, 150);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+
     void (async () => {
+      visitorHasLocalData = !isAuthenticated && hasVisitorLocalData();
       try {
         const [loadedMeta] = await Promise.all([
           session.fetchMeta(),
@@ -422,20 +496,24 @@
         }
       }
     })();
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      window.removeEventListener("scroll", onScroll);
+    };
   });
 
   onDestroy(() => {
     destroyed = true;
     clearPollTimer();
     if (searchTimer !== null) clearTimeout(searchTimer);
+    if (feedScrollTimer !== null) clearTimeout(feedScrollTimer);
   });
 </script>
 
-<section class="editorial-desk" aria-label="BCS Editorial Desk">
+<section class="editorial-desk" aria-label="Editorials">
   <div class="desk-header">
     <div class="desk-heading">
-      <h1 class="desk-title">BCS Editorial Desk</h1>
+      <h1 class="desk-title">Editorials</h1>
       <p class="desk-sub">
         Bangladesh &amp; international opinion essays for BCS Written &amp; Viva preparation
         {#if !loading}
@@ -445,14 +523,16 @@
     </div>
 
     <div class="desk-actions">
-      <button
-        type="button"
-        class="action-btn secondary"
-        onclick={() => (importModalOpen = true)}
-      >
-        + Paste / Import
-      </button>
-      {#if meta?.llm_grading_available && (ungradedAiCount > 0 || meta?.grading)}
+      {#if isAuthenticated}
+        <button
+          type="button"
+          class="action-btn secondary"
+          onclick={() => (importModalOpen = true)}
+        >
+          + Paste / Import
+        </button>
+      {/if}
+      {#if isAdmin && meta?.llm_grading_available && (ungradedAiCount > 0 || meta?.grading)}
         <button
           type="button"
           class="action-btn secondary"
@@ -467,23 +547,39 @@
           {/if}
         </button>
       {/if}
-      <button
-        type="button"
-        class="action-btn primary"
-        disabled={isBusySyncOrGrade}
-        onclick={handleRefresh}
-      >
-        {#if meta?.refreshing}
-          <span class="spinner" aria-hidden="true"></span>
-          <span>Refreshing Editorials...</span>
-        {:else}
-          <span>Refresh Editorials</span>
-        {/if}
-      </button>
+      {#if isAdmin}
+        <button
+          type="button"
+          class="action-btn primary"
+          disabled={isBusySyncOrGrade}
+          onclick={handleRefresh}
+        >
+          {#if meta?.refreshing}
+            <span class="spinner" aria-hidden="true"></span>
+            <span>Refreshing Editorials...</span>
+          {:else}
+            <span>Refresh Editorials</span>
+          {/if}
+        </button>
+      {/if}
     </div>
   </div>
 
-  {#if meta}
+  {#if !isAuthenticated && visitorHasLocalData}
+    <div class="visitor-sync-strip" role="region" aria-label="Local browser notes notice">
+      <span>Saved locally in this browser — sign up to sync your bookmarks &amp; notes across devices.</span>
+      <div class="visitor-sync-btns">
+        <button type="button" class="action-btn secondary" onclick={() => onOpenAuth("signin")}>
+          Sign In
+        </button>
+        <button type="button" class="action-btn primary" onclick={() => onOpenAuth("signup")}>
+          Sign Up to Sync
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  {#if isAdmin && meta}
     <details class="source-health-box">
       <summary class="health-summary">
         <span class="health-pill">
@@ -604,6 +700,18 @@
           }}
         >
           Unread
+        </button>
+        <button
+          type="button"
+          class="seg-btn"
+          class:active={statusFilter === "read"}
+          aria-pressed={statusFilter === "read"}
+          onclick={() => {
+            statusFilter = "read";
+            applyFilterChange();
+          }}
+        >
+          Read
         </button>
         <button
           type="button"
@@ -802,18 +910,22 @@
         </button>
       {:else}
         <p class="empty-heading">No editorials fetched yet.</p>
-        <p class="empty-copy">
-          Click <strong>Refresh Editorials</strong> to scrape all configured Bangladesh and
-          international opinion sources, or add one via <strong>+ Paste / Import</strong>.
-        </p>
-        <button
-          type="button"
-          class="action-btn primary"
-          disabled={meta?.refreshing ?? false}
-          onclick={handleRefresh}
-        >
-          {meta?.refreshing ? "Refreshing Editorials..." : "Refresh Editorials"}
-        </button>
+        {#if isAdmin}
+          <p class="empty-copy">
+            Click <strong>Refresh Editorials</strong> to scrape all configured Bangladesh and
+            international opinion sources, or add one via <strong>+ Paste / Import</strong>.
+          </p>
+          <button
+            type="button"
+            class="action-btn primary"
+            disabled={meta?.refreshing ?? false}
+            onclick={handleRefresh}
+          >
+            {meta?.refreshing ? "Refreshing Editorials..." : "Refresh Editorials"}
+          </button>
+        {:else}
+          <p class="empty-copy">No shared editorials are available yet. Check back soon.</p>
+        {/if}
       {/if}
     </div>
   {:else}
@@ -845,6 +957,9 @@
             {#if article.is_manual}
               <span class="badge manual-badge">Manual</span>
             {/if}
+            {#if article.is_personal}
+              <span class="badge personal-badge">Personal</span>
+            {/if}
             <span class="meta-text">{formatDate(article.published_at)}</span>
             <span class="meta-text">
               {article.reading_time_min} min · {article.word_count}w
@@ -858,7 +973,7 @@
             <button
               type="button"
               class="title-link-btn"
-              onclick={() => onSelectArticle(article.id)}
+              onclick={() => handleSelectArticle(article.id)}
             >
               {article.title}
             </button>
@@ -951,7 +1066,7 @@
               <button
                 type="button"
                 class="read-btn"
-                onclick={() => onSelectArticle(article.id)}
+                onclick={() => handleSelectArticle(article.id)}
               >
                 Open Reader →
               </button>
@@ -978,6 +1093,7 @@
   <ImportEditorialModal
     open={importModalOpen}
     {themes}
+    {isAdmin}
     onClose={() => (importModalOpen = false)}
     onSaved={(saved) => {
       importModalOpen = false;
@@ -987,6 +1103,30 @@
 </section>
 
 <style>
+  .visitor-sync-strip {
+    padding: 10px 14px;
+    border: 1px solid var(--brand);
+    border-radius: 8px;
+    background: var(--brand-soft);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.86rem;
+  }
+
+  .visitor-sync-btns {
+    display: flex;
+    gap: 8px;
+  }
+
+  .personal-badge {
+    background: var(--brand-soft);
+    color: var(--brand);
+    border: 1px solid var(--brand);
+  }
+
   .editorial-desk {
     padding-top: 18px;
     display: flex;

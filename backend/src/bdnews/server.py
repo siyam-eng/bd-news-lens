@@ -21,6 +21,15 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from bdnews.auth import (
+    AdminUser,
+    AuthConfig,
+    AuthService,
+    OptionalUser,
+    TokenClaims,
+    create_auth_router,
+    resolve_auth_config,
+)
 from bdnews.config import load_config
 from bdnews.editorials.router import EditorialsController, create_editorials_router
 from bdnews.models import PipelineStage
@@ -88,6 +97,8 @@ def create_app(
     database_url: str | None = None,
     unpooled_url: str | None = None,
     refresh_if_missing: bool = False,
+    auth_config: AuthConfig | None = None,
+    token_verifier: Callable[[str], TokenClaims] | None = None,
 ) -> FastAPI:
     """Create the local FastAPI application for BD News Lens."""
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -124,6 +135,15 @@ def create_app(
                 LazySqliteCooldownStore(db_path, create_on_write=True),
             ]
         )
+
+    effective_auth_config = auth_config or resolve_auth_config(
+        db_backend=editorials_controller.store.backend
+    )
+    auth_service = AuthService(
+        config=effective_auth_config,
+        store=editorials_controller.store,
+        verifier=token_verifier,
+    )
 
     lock = asyncio.Lock()
     state = _ServerState(last_run_at=_read_existing_last_run(export_dir))
@@ -216,6 +236,7 @@ def create_app(
             await editorials_controller.shutdown()
 
     app = FastAPI(title="BD News Lens Local Server", lifespan=lifespan)
+    app.state.auth_service = auth_service
     app.add_middleware(GZipMiddleware, minimum_size=1000)
 
     ping_lock = threading.Lock()
@@ -245,16 +266,17 @@ def create_app(
         }
 
     @app.get("/api/status", response_model=StatusResponse)
-    def get_status() -> StatusResponse:
+    def get_status(user: OptionalUser) -> StatusResponse:
         cfg = load_config(config_path)
         llm_enabled = bool(cfg.llm.api_key) and not cfg.llm.no_llm
+        is_admin = user is not None and user.role == "admin"
         return StatusResponse(
             mode="local",
             refreshing=state.refreshing,
             stage=state.stage,
-            stage_detail=state.stage_detail,
+            stage_detail=state.stage_detail if is_admin else None,
             last_run_at=state.last_run_at,
-            last_error=state.last_error,
+            last_error=state.last_error if is_admin else None,
             llm_enabled=llm_enabled,
             database_backend=editorials_controller.store.backend,
             database_ok=_get_cached_db_ok(),
@@ -263,6 +285,7 @@ def create_app(
     @app.post("/api/refresh", status_code=202)
     async def post_refresh(
         response: Response,
+        _admin: AdminUser,
         payload: Annotated[RefreshRequest | None, Body()] = None,
     ) -> dict[str, Any]:
         if lock.locked() or state.refreshing:
@@ -277,7 +300,8 @@ def create_app(
         response.status_code = 202
         return {"started": True, "stage": state.stage}
 
-    app.include_router(create_editorials_router(editorials_controller))
+    app.include_router(create_auth_router(auth_service))
+    app.include_router(create_editorials_router(editorials_controller, auth_service=auth_service))
     app.mount("/data", StaticFiles(directory=str(export_dir)), name="data")
     app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
     return app

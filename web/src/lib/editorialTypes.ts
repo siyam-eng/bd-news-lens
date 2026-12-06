@@ -256,6 +256,8 @@ export interface EditorialArticleSummary {
   reading_time_min: number;
   summary: string;
   themes: string[];
+  owner_user_id?: string | null;
+  is_personal?: boolean;
   is_manual: boolean;
   is_read: boolean;
   is_bookmarked: boolean;
@@ -305,6 +307,8 @@ export interface ImportUrlPreview {
   themes: string[];
 }
 
+export type EditorialVisibility = "shared" | "personal";
+
 export interface CreateManualEditorialInput {
   title: string;
   source_name: string;
@@ -315,6 +319,7 @@ export interface CreateManualEditorialInput {
   published_at?: string | null;
   body_text: string;
   themes?: string[];
+  visibility?: EditorialVisibility;
 }
 
 export interface ImportUrlInput {
@@ -323,6 +328,7 @@ export interface ImportUrlInput {
   source_name?: string;
   themes?: string[];
   save?: boolean;
+  visibility?: EditorialVisibility;
 }
 
 export interface UpdateEditorialInput {
@@ -391,4 +397,52 @@ export interface AnchorRect {
   right: number;
   width: number;
   height: number;
+}
+
+export type UserRole = "member" | "admin";
+export type AuthMode = "neon" | "local_bypass";
+
+export interface UserProfile {
+  user_id: string;
+  email: string;
+  display_name: string;
+  bio: string;
+  study_focus: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminUserSummary extends UserProfile {
+  annotations_count: number;
+  personal_editorials_count: number;
+}
+
+export interface AuthConfig {
+  auth_mode: AuthMode;
+  neon_auth_url: string | null;
+}
+
+export interface AuthState {
+  ready: boolean;
+  authMode: AuthMode;
+  neonAuthUrl: string | null;
+  user: UserProfile | null;
+  isAuthenticated: boolean;
+  isAdmin: boolean;
+  syncNotice: string | null;
+  syncRevision: number;
+}
+
+export interface VisitorStudyStateEntry {
+  is_read: boolean;
+  is_bookmarked: boolean;
+  updated_at: string;
+}
+
+export interface SyncVisitorResponse {
+  synced_study_states: number;
+  synced_annotations: number;
+  skipped_annotations: number;
 }

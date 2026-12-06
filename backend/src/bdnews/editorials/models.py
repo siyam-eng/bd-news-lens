@@ -36,6 +36,8 @@ BcsPaperFit = Literal[
     "ir_policy_brief",
 ]
 GradingSource = Literal["heuristic", "llm"]
+EditorialVisibility = Literal["shared", "personal"]
+UserRole = Literal["member", "admin"]
 EditorialSort = Literal[
     "score",
     "newest",
@@ -148,6 +150,8 @@ class EditorialArticleSummary(BaseModel):
     reading_time_min: int = Field(ge=1)
     summary: str
     themes: list[str] = Field(default_factory=list)
+    owner_user_id: str | None = None
+    is_personal: bool = False
     is_manual: bool = False
     is_read: bool = False
     is_bookmarked: bool = False
@@ -195,6 +199,7 @@ class ManualEditorialRequest(BaseModel):
     published_at: str | None = None
     body_text: str = Field(min_length=1)
     themes: list[str] | None = None
+    visibility: EditorialVisibility | None = None
 
 
 class ImportUrlRequest(BaseModel):
@@ -205,6 +210,7 @@ class ImportUrlRequest(BaseModel):
     source_name: str | None = None
     themes: list[str] | None = None
     save: bool = False
+    visibility: EditorialVisibility | None = None
 
 
 class ImportUrlPreviewResponse(BaseModel):
@@ -280,3 +286,76 @@ class ExtractedEditorial(BaseModel):
     summary: str
     language: Language
     sitename: str | None = None
+
+
+class UserProfile(BaseModel):
+    """Member profile stored in user_profiles."""
+
+    user_id: str
+    email: str
+    display_name: str
+    bio: str = ""
+    study_focus: str = ""
+    role: UserRole = "member"
+    is_active: bool = True
+    created_at: datetime
+    updated_at: datetime
+
+
+class AdminUserSummary(UserProfile):
+    """User profile enriched with study artifact counts for the Admin panel."""
+
+    annotations_count: int = Field(default=0, ge=0)
+    personal_editorials_count: int = Field(default=0, ge=0)
+
+
+class PatchProfileRequest(BaseModel):
+    """Request body for PATCH /api/auth/profile."""
+
+    display_name: str | None = None
+    bio: str | None = None
+    study_focus: str | None = None
+
+
+class PatchAdminUserRequest(BaseModel):
+    """Request body for PATCH /api/admin/users/{user_id}."""
+
+    role: UserRole | None = None
+    is_active: bool | None = None
+
+
+class VisitorStudyStateSync(BaseModel):
+    """Single article read/bookmark state captured locally by a Visitor."""
+
+    article_id: str = Field(min_length=1)
+    is_read: bool = False
+    is_bookmarked: bool = False
+
+
+class SyncVisitorRequest(BaseModel):
+    """Batch payload for POST /api/auth/sync-visitor."""
+
+    study_states: list[VisitorStudyStateSync] = Field(default_factory=list)
+    annotations: list[CreateAnnotationRequest] = Field(default_factory=list)
+
+
+class SyncVisitorResponse(BaseModel):
+    """Summary of Visitor localStorage items merged into a Member account."""
+
+    synced_study_states: int = Field(default=0, ge=0)
+    synced_annotations: int = Field(default=0, ge=0)
+    skipped_annotations: int = Field(default=0, ge=0)
+
+
+class AuthConfigResponse(BaseModel):
+    """Runtime authentication mode and Neon Auth discovery config for the frontend."""
+
+    auth_mode: Literal["neon", "local_bypass"]
+    neon_auth_url: str | None = None
+
+
+class AuthMeResponse(BaseModel):
+    """Response model for GET /api/auth/me."""
+
+    authenticated: bool
+    user: UserProfile | None = None

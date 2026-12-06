@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@neon/auth": "^0.8.2",
     "svelte": "^5.19.0"
   },
   "devDependencies": {

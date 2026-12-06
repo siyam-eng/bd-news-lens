@@ -4,6 +4,7 @@ import App from "../src/App.svelte";
 import EditorialReader from "../src/components/editorials/EditorialReader.svelte";
 import EssayNotebook from "../src/components/editorials/EssayNotebook.svelte";
 import ImportEditorialModal from "../src/components/editorials/ImportEditorialModal.svelte";
+import { resetAuthState } from "../src/lib/auth";
 import {
   clearEditorialCaches,
   createEditorialSession,
@@ -258,6 +259,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+    resetAuthState();
     clearEditorialCaches();
     resetEditorialSession();
     localStorage.clear();
@@ -275,7 +277,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
       expect(screen.getByText("News Headline Sample")).toBeTruthy();
     });
 
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     expect(screen.getByText(/requires local mode/i)).toBeTruthy();
     expect(screen.getByText(/bdnews serve/i)).toBeTruthy();
 
@@ -298,7 +300,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
     });
 
     // Switch to BCS Editorials
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     await waitFor(() => {
       expect(screen.getByText("Restoring Credibility in Banking Governance")).toBeTruthy();
     });
@@ -387,7 +389,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
       expect(screen.getByText("News Headline Sample")).toBeTruthy();
     });
 
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     await waitFor(() => {
       expect(screen.getByText("Restoring Credibility in Banking Governance")).toBeTruthy();
     });
@@ -477,10 +479,10 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
     await fireEvent.input(searchInput, { target: { value: "inflation" } });
 
     await waitFor(() => {
-      const exportLink = screen.getByRole("link", {
+      const exportBtn = screen.getByRole("button", {
         name: /Export Markdown/i,
-      }) as HTMLAnchorElement;
-      expect(exportLink.getAttribute("href")).toBe(
+      }) as HTMLButtonElement;
+      expect(exportBtn.getAttribute("data-export-url")).toBe(
         "./api/annotations/export.md?note_type=data_stat&q=inflation"
       );
     });
@@ -507,7 +509,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
       expect(screen.getByText("News Headline Sample")).toBeTruthy();
     });
 
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     await waitFor(() => {
       expect(screen.getByText("No editorials fetched yet.")).toBeTruthy();
     });
@@ -533,7 +535,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
       expect(screen.getByText("News Headline Sample")).toBeTruthy();
     });
 
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     await waitFor(() => {
       expect(screen.getByText(/Must Read · 86\/100/)).toBeTruthy();
       expect(
@@ -574,7 +576,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
       expect(screen.getByText("News Headline Sample")).toBeTruthy();
     });
 
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     await waitFor(() => {
       expect(screen.getByText("Restoring Credibility in Banking Governance")).toBeTruthy();
     });
@@ -641,7 +643,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
       expect(screen.getByText("News Headline Sample")).toBeTruthy();
     });
 
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     await waitFor(() => {
       expect(screen.getByText("Restoring Credibility in Banking Governance")).toBeTruthy();
     });
@@ -704,7 +706,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
       expect(screen.getByText("News Headline Sample")).toBeTruthy();
     });
 
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     await waitFor(() => {
       expect(screen.getByText("Restoring Credibility in Banking Governance")).toBeTruthy();
     });
@@ -842,7 +844,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
     });
 
     // Populate feedCache and articleCache first
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     await waitFor(() => {
       expect(screen.getByText("3 notes")).toBeTruthy();
     });
@@ -888,9 +890,9 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
     // Remount App -> Feed must show "3 notes" cleanly
     render(App);
     await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "BCS Editorials" })).toBeTruthy();
+      expect(screen.getByRole("tab", { name: "Editorials" })).toBeTruthy();
     });
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     await waitFor(() => {
       expect(screen.getByText("3 notes")).toBeTruthy();
     });
@@ -916,7 +918,7 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
       expect(screen.getByText("News Headline Sample")).toBeTruthy();
     });
 
-    await fireEvent.click(screen.getByRole("tab", { name: "BCS Editorials" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
     await waitFor(() => {
       expect(screen.getByText("First Banking Essay")).toBeTruthy();
     });
@@ -1173,12 +1175,299 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
     });
     expect(session.getCachedNotebook(nbKey)?.map((n) => n.id)).toEqual(["a1", "a2"]);
   });
+
+  it("filters Read articles, persists Read status filter across remount, and resets filters back to All", async () => {
+    stubShellFetch({ localMode: true });
+    const unreadArt = makeArticle({
+      id: "ed_unread",
+      title: "Unread Monetary Policy Essay",
+      is_read: false,
+    });
+    const readArt = makeArticle({
+      id: "ed_read",
+      title: "Already Read Fiscal Policy Essay",
+      is_read: true,
+    });
+    const transport = createInMemoryEditorialTransport({
+      meta: makeMeta(),
+      articles: [unreadArt, readArt],
+    });
+    setEditorialTransport(transport);
+
+    const firstView = render(App);
+    await waitFor(() => {
+      expect(screen.getByText("News Headline Sample")).toBeTruthy();
+    });
+
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
+    await waitFor(() => {
+      expect(screen.getByText("Unread Monetary Policy Essay")).toBeTruthy();
+      expect(screen.getByText("Already Read Fiscal Policy Essay")).toBeTruthy();
+    });
+
+    const statusGroup = screen.getByRole("group", { name: "Reading status" });
+    const readTab = within(statusGroup).getByRole("button", { name: "Read" });
+    await fireEvent.click(readTab);
+
+    await waitFor(() => {
+      expect(screen.getByText("Already Read Fiscal Policy Essay")).toBeTruthy();
+      expect(screen.queryByText("Unread Monetary Policy Essay")).toBeNull();
+    });
+    expect(readTab.getAttribute("aria-pressed")).toBe("true");
+    expect(
+      transport
+        .getCalls("listEditorials")
+        .some((c) => (c.args[0] as { unread?: boolean } | undefined)?.unread === false)
+    ).toBe(true);
+
+    // Persists "read" across remount
+    firstView.unmount();
+    render(App);
+
+    await waitFor(() => {
+      const remountStatusGroup = screen.getByRole("group", { name: "Reading status" });
+      expect(
+        within(remountStatusGroup).getByRole("button", { name: "Read" }).getAttribute("aria-pressed")
+      ).toBe("true");
+      expect(screen.getByText("Already Read Fiscal Policy Essay")).toBeTruthy();
+      expect(screen.queryByText("Unread Monetary Policy Essay")).toBeNull();
+    });
+
+    // Combine with non-matching search so Reset Filters button appears, then reset
+    await fireEvent.input(screen.getByLabelText("Search editorials"), {
+      target: { value: "nonexistent-query-xyz" },
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Reset Filters" })).toBeTruthy();
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Reset Filters" }));
+
+    await waitFor(() => {
+      const resetStatusGroup = screen.getByRole("group", { name: "Reading status" });
+      expect(
+        within(resetStatusGroup).getByRole("button", { name: "All" }).getAttribute("aria-pressed")
+      ).toBe("true");
+      expect(screen.getByText("Unread Monetary Policy Essay")).toBeTruthy();
+      expect(screen.getByText("Already Read Fiscal Policy Essay")).toBeTruthy();
+    });
+  });
+
+  it("marks unread article read from bottom bar, returns immediately with coherent Unread/Read caches, and rolls back on failure", async () => {
+    stubShellFetch({ localMode: true });
+    const ed1 = makeArticle({
+      id: "ed_1",
+      title: "Unread Banking Reform Essay",
+      is_read: false,
+    });
+    const ed2 = makeArticle({
+      id: "ed_2",
+      title: "Second Unread Essay",
+      is_read: false,
+    });
+    const transport = createInMemoryEditorialTransport({
+      meta: makeMeta(),
+      articles: [ed1, ed2],
+    });
+    setEditorialTransport(transport);
+
+    render(App);
+    await waitFor(() => {
+      expect(screen.getByText("News Headline Sample")).toBeTruthy();
+    });
+
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
+    await waitFor(() => {
+      expect(screen.getByText("Unread Banking Reform Essay")).toBeTruthy();
+    });
+
+    const statusGroup = screen.getByRole("group", { name: "Reading status" });
+    await fireEvent.click(within(statusGroup).getByRole("button", { name: "Unread" }));
+    await waitFor(() => {
+      expect(
+        within(statusGroup).getByRole("button", { name: "Unread" }).getAttribute("aria-pressed")
+      ).toBe("true");
+    });
+
+    // Defer updateEditorial so we can observe 0ms return + cache coherence while PATCH is in flight
+    const deferredPatch = transport.deferNext<EditorialArticleDetail>("updateEditorial");
+
+    await fireEvent.click(screen.getByText("Unread Banking Reform Essay"));
+    const footer = await screen.findByLabelText("Article reading actions");
+    await fireEvent.click(within(footer).getByRole("button", { name: "Mark as Read" }));
+
+    // Immediately returned to Unread feed and ed_1 is already absent even before PATCH resolves
+    await waitFor(() => {
+      expect(screen.getByText("Second Unread Essay")).toBeTruthy();
+      expect(screen.queryByText("Unread Banking Reform Essay")).toBeNull();
+    });
+
+    await deferredPatch.waitUntilCalled();
+    deferredPatch.resolveDefault();
+
+    // Switch to Read tab -> ed_1 now appears
+    const feedStatusGroup = screen.getByRole("group", { name: "Reading status" });
+    await fireEvent.click(within(feedStatusGroup).getByRole("button", { name: "Read" }));
+    await waitFor(() => {
+      expect(screen.getByText("Unread Banking Reform Essay")).toBeTruthy();
+    });
+
+    // Now test rollback when PATCH fails for ed_2 from Unread feed
+    await fireEvent.click(within(feedStatusGroup).getByRole("button", { name: "Unread" }));
+    await waitFor(() => {
+      expect(screen.getByText("Second Unread Essay")).toBeTruthy();
+    });
+
+    const deferredFailPatch = transport.deferNext<EditorialArticleDetail>("updateEditorial");
+    await fireEvent.click(screen.getByText("Second Unread Essay"));
+    const footer2 = await screen.findByLabelText("Article reading actions");
+    await fireEvent.click(within(footer2).getByRole("button", { name: "Mark as Read" }));
+
+    // Optimistically gone from Unread feed
+    await waitFor(() => {
+      expect(screen.queryByText("Second Unread Essay")).toBeNull();
+    });
+
+    // Reject PATCH -> rolls back Unread cache so ed_2 reappears
+    await deferredFailPatch.waitUntilCalled();
+    deferredFailPatch.reject(new Error("Server unavailable"));
+
+    await waitFor(() => {
+      expect(screen.getByText("Second Unread Essay")).toBeTruthy();
+    });
+  });
+
+  it("toggles an already-read article back to unread in place from the bottom bar", async () => {
+    stubShellFetch({ localMode: true });
+    const readArt = makeArticle({
+      id: "ed_read_1",
+      title: "Completed Trade Policy Essay",
+      is_read: true,
+    });
+    const transport = createInMemoryEditorialTransport({
+      meta: makeMeta(),
+      articles: [readArt],
+    });
+    setEditorialTransport(transport);
+
+    render(App);
+    await waitFor(() => {
+      expect(screen.getByText("News Headline Sample")).toBeTruthy();
+    });
+
+    await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
+    await waitFor(() => {
+      expect(screen.getByText("Completed Trade Policy Essay")).toBeTruthy();
+    });
+
+    await fireEvent.click(screen.getByText("Completed Trade Policy Essay"));
+    const footer = await screen.findByLabelText("Article reading actions");
+    const bottomBtn = within(footer).getByRole("button", { name: "✓ Read (Mark Unread)" });
+    await fireEvent.click(bottomBtn);
+
+    // Stays in EditorialReader and updates button text to Mark as Read
+    await waitFor(() => {
+      expect(screen.getByLabelText("Article reading actions")).toBeTruthy();
+      expect(within(footer).getByRole("button", { name: "Mark as Read" })).toBeTruthy();
+    });
+  });
+
+  it("navigates via Explore Other Articles and BCS Editorials header tab, hides footer in Markdown edit mode, and restores feed scroll", async () => {
+    stubShellFetch({ localMode: true });
+    const ed1 = makeArticle({
+      id: "ed_1",
+      title: "Scroll & Navigation Test Essay",
+      is_read: false,
+      scope: "bangladesh",
+    });
+    const transport = createInMemoryEditorialTransport({
+      meta: makeMeta(),
+      articles: [ed1],
+    });
+    setEditorialTransport(transport);
+
+    const prevScrollYDescriptor = Object.getOwnPropertyDescriptor(window, "scrollY");
+    const prevScrollTo = window.scrollTo;
+    let currentScrollY = 0;
+    Object.defineProperty(window, "scrollY", {
+      configurable: true,
+      get: () => currentScrollY,
+    });
+    const scrollToSpy = vi.fn((options?: ScrollToOptions | number, yArg?: number) => {
+      if (typeof options === "number") {
+        currentScrollY = typeof yArg === "number" ? yArg : 0;
+      } else if (options && typeof options.top === "number") {
+        currentScrollY = options.top;
+      }
+    });
+    window.scrollTo = scrollToSpy as unknown as typeof window.scrollTo;
+
+    try {
+      render(App);
+      await waitFor(() => {
+        expect(screen.getByText("News Headline Sample")).toBeTruthy();
+      });
+
+      await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
+      await waitFor(() => {
+        expect(screen.getByText("Scroll & Navigation Test Essay")).toBeTruthy();
+      });
+
+      // Activate Bangladesh filter and simulate scrolling down the feed
+      const bdBtn = screen.getByRole("button", { name: "Bangladesh" });
+      await fireEvent.click(bdBtn);
+      currentScrollY = 480;
+
+      // Open article -> saves feed scroll (480) and resets reader scroll to 0
+      await fireEvent.click(screen.getByText("Scroll & Navigation Test Essay"));
+      const footer = await screen.findByLabelText("Article reading actions");
+      await waitFor(() => {
+        expect(scrollToSpy).toHaveBeenCalledWith({ top: 0 });
+      });
+
+      // Footer is hidden while editing Markdown
+      await fireEvent.click(screen.getByRole("button", { name: "Edit Markdown" }));
+      expect(screen.queryByLabelText("Article reading actions")).toBeNull();
+      await fireEvent.click(screen.getByRole("button", { name: "Close Editor" }));
+      const reopenedFooter = screen.getByLabelText("Article reading actions");
+
+      // Click Explore Other Articles -> returns to feed, preserves filter, keeps unread, restores scroll 480
+      scrollToSpy.mockClear();
+      await fireEvent.click(
+        within(reopenedFooter).getByRole("button", { name: "Explore Other Articles" })
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText("Scroll & Navigation Test Essay")).toBeTruthy();
+        expect(screen.getByRole("button", { name: "Bangladesh" }).getAttribute("aria-pressed")).toBe(
+          "true"
+        );
+        expect(scrollToSpy).toHaveBeenCalledWith({ top: 480 });
+      });
+      expect(transport.getCalls("updateEditorial")).toHaveLength(0);
+
+      // Re-open article, then click BCS Editorials header tab -> returns to feed
+      await fireEvent.click(screen.getByText("Scroll & Navigation Test Essay"));
+      await screen.findByLabelText("Article reading actions");
+
+      await fireEvent.click(screen.getByRole("tab", { name: "Editorials" }));
+      await waitFor(() => {
+        expect(screen.getByText("Scroll & Navigation Test Essay")).toBeTruthy();
+        expect(screen.queryByLabelText("Article reading actions")).toBeNull();
+      });
+    } finally {
+      window.scrollTo = prevScrollTo;
+      if (prevScrollYDescriptor) {
+        Object.defineProperty(window, "scrollY", prevScrollYDescriptor);
+      }
+    }
+  });
 });
 
 describe("EditorialSession unit contracts", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
+    resetAuthState();
     clearEditorialCaches();
     resetEditorialSession();
   });

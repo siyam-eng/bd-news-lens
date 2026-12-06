@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { WorkspaceTab } from "../lib/editorialTypes";
+  import type { AuthState, WorkspaceTab } from "../lib/editorialTypes";
   import type { DigestStats, LocalStatus, PipelineStage, UILang } from "../lib/types";
 
   interface Props {
@@ -10,11 +10,16 @@
     localStatus: LocalStatus | null;
     refreshError: string | null;
     workspace?: WorkspaceTab;
+    authState?: AuthState;
     onWorkspaceChange?: (tab: WorkspaceTab) => void;
     onToggleLang: () => void;
     onToggleTheme: () => void;
     onOpenHealth: () => void;
     onRefresh: () => void;
+    onOpenAuth?: (mode: "signin" | "signup") => void;
+    onOpenProfile?: () => void;
+    onOpenAdminUsers?: () => void;
+    onSignOut?: () => void;
   }
 
   let {
@@ -25,12 +30,20 @@
     localStatus,
     refreshError,
     workspace = "news",
+    authState,
     onWorkspaceChange = () => {},
     onToggleLang,
     onToggleTheme,
     onOpenHealth,
     onRefresh,
+    onOpenAuth = () => {},
+    onOpenProfile = () => {},
+    onOpenAdminUsers = () => {},
+    onSignOut = () => {},
   }: Props = $props();
+
+  let menuOpen = $state(false);
+  let menuWrapEl: HTMLDivElement | undefined = $state();
 
   const STAGE_LABELS: Record<PipelineStage, { en: string; bn: string }> = {
     idle: { en: "Idle", bn: "প্রস্তুত" },
@@ -42,12 +55,35 @@
   };
 
   let allHealthy = $derived(stats.sources_synced >= stats.sources_total);
+  let isAdmin = $derived(authState?.isAdmin ?? false);
+  let isAuthenticated = $derived(authState?.isAuthenticated ?? false);
+  let initials = $derived.by(() => {
+    const raw = authState?.user?.display_name?.trim() || "";
+    if (!raw) return "U";
+    const parts = raw.split(/\s+/);
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
+  });
   let stageText = $derived(
     localStatus
       ? STAGE_LABELS[localStatus.stage]?.[lang] ?? localStatus.stage
       : ""
   );
+
+  function handleWindowClick(e: MouseEvent) {
+    if (!menuOpen || !menuWrapEl) return;
+    if (!menuWrapEl.contains(e.target as Node)) {
+      menuOpen = false;
+    }
+  }
 </script>
+
+<svelte:window
+  onclick={handleWindowClick}
+  onkeydown={(e) => {
+    if (e.key === "Escape") menuOpen = false;
+  }}
+/>
 
 <header class="masthead">
   <div class="masthead-top">
@@ -63,7 +99,7 @@
     </div>
 
     <div class="header-controls">
-      {#if workspace === "news"}
+      {#if workspace === "news" && isAdmin}
         <button
           type="button"
           class="control-btn health-pill"
@@ -100,7 +136,7 @@
         {scheme === "dark" ? "☀ Light" : "☾ Dark"}
       </button>
 
-      {#if workspace === "news" && localStatus !== null}
+      {#if workspace === "news" && localStatus !== null && isAdmin}
         <button
           type="button"
           class="control-btn refresh-btn"
@@ -114,6 +150,82 @@
             <span lang={lang}>{lang === "bn" ? "রিফ্রেশ করুন" : "Refresh Now"}</span>
           {/if}
         </button>
+      {/if}
+
+      {#if localStatus !== null && authState?.ready}
+        {#if isAuthenticated && authState.user}
+          <div class="user-menu-wrap" bind:this={menuWrapEl}>
+            <button
+              type="button"
+              class="control-btn user-menu-btn"
+              aria-expanded={menuOpen}
+              aria-haspopup="menu"
+              onclick={() => (menuOpen = !menuOpen)}
+            >
+              <span class="avatar-chip" aria-hidden="true">{initials}</span>
+              <span class="user-label">{authState.user.display_name}</span>
+              {#if isAdmin}
+                <span class="admin-pill">Admin</span>
+              {/if}
+            </button>
+            {#if menuOpen}
+              <div class="user-dropdown" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="dropdown-item"
+                  onclick={() => {
+                    menuOpen = false;
+                    onOpenProfile();
+                  }}
+                >
+                  Profile
+                </button>
+                {#if isAdmin}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="dropdown-item"
+                    onclick={() => {
+                      menuOpen = false;
+                      onOpenAdminUsers();
+                    }}
+                  >
+                    Manage Users
+                  </button>
+                {/if}
+                {#if authState.authMode !== "local_bypass"}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="dropdown-item danger"
+                    onclick={() => {
+                      menuOpen = false;
+                      onSignOut();
+                    }}
+                  >
+                    Sign Out
+                  </button>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {:else}
+          <button
+            type="button"
+            class="control-btn auth-signin-btn"
+            onclick={() => onOpenAuth("signin")}
+          >
+            Sign In
+          </button>
+          <button
+            type="button"
+            class="control-btn auth-signup-btn"
+            onclick={() => onOpenAuth("signup")}
+          >
+            Sign Up
+          </button>
+        {/if}
       {/if}
     </div>
   </div>
@@ -138,7 +250,7 @@
         aria-selected={workspace === "editorials"}
         onclick={() => onWorkspaceChange("editorials")}
       >
-        BCS Editorials
+        Editorials
       </button>
       <button
         type="button"
@@ -310,5 +422,72 @@
     background: var(--surface);
     color: var(--brand);
     box-shadow: 0 1px 2px rgba(15, 20, 18, 0.08);
+  }
+
+  .auth-signup-btn {
+    background: var(--brand);
+    color: #ffffff;
+    border-color: var(--brand);
+  }
+
+  .user-menu-wrap {
+    position: relative;
+  }
+
+  .avatar-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 999px;
+    background: var(--brand-soft);
+    color: var(--brand);
+    font-size: 0.7rem;
+    font-weight: 700;
+  }
+
+  .admin-pill {
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--brand-soft);
+    color: var(--brand);
+  }
+
+  .user-dropdown {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    min-width: 170px;
+    padding: 5px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    box-shadow: 0 8px 24px rgba(15, 20, 18, 0.14);
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .dropdown-item {
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--ink);
+    text-align: left;
+    padding: 7px 10px;
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+
+  .dropdown-item:hover {
+    background: var(--surface-muted);
+  }
+
+  .dropdown-item.danger {
+    color: var(--crimson);
   }
 </style>

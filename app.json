@@ -48,6 +48,18 @@
       "description": "Pin Uvicorn to 1 worker process so 512 MB Basic dynos stay under memory quota and keep in-process refresh locks consistent.",
       "value": "1",
       "required": false
+    },
+    "NEON_AUTH_BASE_URL": {
+      "description": "Managed Neon Auth base URL (including /auth path) for runtime frontend auth discovery and JWT issuer verification.",
+      "required": false
+    },
+    "NEON_AUTH_JWKS_URL": {
+      "description": "Managed Neon Auth JWKS URL used by FastAPI to verify bearer JWTs (defaults to <NEON_AUTH_BASE_URL>/.well-known/jwks.json).",
+      "required": false
+    },
+    "BDNEWS_ADMIN_EMAILS": {
+      "description": "Comma-separated list of Admin email addresses automatically granted Admin role and initial legacy data ownership.",
+      "required": false
     }
   }
 }

@@ -452,16 +452,18 @@ def test_import_sqlite_to_postgres_merges_legacy_cooldowns_and_deduplicates_summ
 
     assert [uri for uri, _ in driver.connect_calls] == [unpooled]
     assert driver.commits == 1
-    assert len(summary) == 9
+    assert len(summary) == 11
     assert [name for name, _, _ in summary] == [
         "articles",
         "embeddings",
         "cluster_analyses",
         "model_cooldowns",
         "source_runs",
+        "user_profiles",
         "editorial_articles",
         "editorial_grades",
         "editorial_annotations",
+        "editorial_study_state",
         "editorial_runs",
     ]
     by_table = {name: (ins, total) for name, ins, total in summary}

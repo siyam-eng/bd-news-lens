@@ -33,11 +33,22 @@
   interface Props {
     articleId: string;
     focusAnnotationId?: string | null;
+    isAdmin?: boolean;
+    isAuthenticated?: boolean;
+    onOpenAuth?: (mode: "signin" | "signup") => void;
     onBack: () => void;
     onDeleted?: () => void;
   }
 
-  let { articleId, focusAnnotationId = null, onBack, onDeleted }: Props = $props();
+  let {
+    articleId,
+    focusAnnotationId = null,
+    isAdmin = true,
+    isAuthenticated = true,
+    onOpenAuth = () => {},
+    onBack,
+    onDeleted,
+  }: Props = $props();
 
   interface PendingDraft {
     paragraphIndex: number;
@@ -84,6 +95,9 @@
   }
 
   let article: EditorialArticleDetail | null = $state(null);
+  let canEditArticle = $derived(
+    Boolean(article && ((article.is_personal && isAuthenticated) || (!article.is_personal && isAdmin)))
+  );
   let themes: BcsThemeMeta[] = $state([]);
   let loading = $state(true);
   let error: string | null = $state(null);
@@ -119,6 +133,7 @@
   let justHandledSelection = false;
   let destroyed = false;
   let loadSeq = 0;
+  let scrollRestoredForId: string | null = null;
 
   let themeMap = $derived(new Map(themes.map((t) => [t.id, t])));
 
@@ -179,22 +194,27 @@
     } else {
       activeAnnotationId = null;
       await tick();
+      if (destroyed || article?.id !== id) return;
       try {
         const savedScroll = sessionStorage.getItem(`bdnews-reader-scroll:${id}`);
-        if (savedScroll && typeof window.scrollTo === "function") {
-          const y = Number(savedScroll);
-          if (Number.isFinite(y) && y > 0) {
-            window.scrollTo({ top: y });
-          }
+        if (typeof window.scrollTo === "function") {
+          const y = savedScroll ? Number(savedScroll) : 0;
+          window.scrollTo({ top: Number.isFinite(y) && y > 0 ? y : 0 });
         }
       } catch {
-        // Ignore storage errors.
+        if (typeof window.scrollTo === "function") {
+          window.scrollTo({ top: 0 });
+        }
       }
+    }
+    if (!destroyed && article?.id === id) {
+      scrollRestoredForId = id;
     }
   }
 
   async function loadReaderData(id: string) {
     const seq = ++loadSeq;
+    scrollRestoredForId = null;
     const cached = session.getCachedArticle(id);
     const cachedMeta = session.getCachedMeta();
 
@@ -304,7 +324,7 @@
     });
 
     const onScroll = () => {
-      if (!article) return;
+      if (!article || scrollRestoredForId !== article.id) return;
       const currentId = article.id;
       if (scrollSaveTimer !== null) clearTimeout(scrollSaveTimer);
       scrollSaveTimer = setTimeout(() => {
@@ -377,6 +397,15 @@
         actionError = res.error ?? "Failed to update read status";
       }
     });
+  }
+
+  function handleBottomToggleRead() {
+    if (!article) return;
+    const wasRead = article.is_read;
+    toggleRead();
+    if (!wasRead) {
+      onBack();
+    }
   }
 
   function toggleBookmark() {
@@ -909,63 +938,65 @@
           </button>
         </div>
 
-        <button
-          type="button"
-          class="tool-btn"
-          class:active={editingMarkdown}
-          aria-expanded={editingMarkdown}
-          disabled={busyToolbar}
-          onclick={() => (editingMarkdown ? (editingMarkdown = false) : openMarkdownEditor())}
-        >
-          {editingMarkdown ? "Close Editor" : "Edit Markdown"}
-        </button>
-
-        {#if themes.length > 0}
+        {#if canEditArticle}
           <button
             type="button"
             class="tool-btn"
-            class:active={editingThemes}
-            aria-expanded={editingThemes}
-            onclick={() => (editingThemes = !editingThemes)}
+            class:active={editingMarkdown}
+            aria-expanded={editingMarkdown}
+            disabled={busyToolbar}
+            onclick={() => (editingMarkdown ? (editingMarkdown = false) : openMarkdownEditor())}
           >
-            BCS Themes ({article.themes.length})
+            {editingMarkdown ? "Close Editor" : "Edit Markdown"}
           </button>
-        {/if}
 
-        {#if confirmingDeleteArticle}
-          <div class="delete-confirm">
-            <span class="confirm-text">Delete?</span>
-            <button
-              type="button"
-              class="tool-btn danger"
-              disabled={busyToolbar}
-              onclick={handleConfirmDeleteArticle}
-            >
-              Confirm Delete
-            </button>
+          {#if themes.length > 0}
             <button
               type="button"
               class="tool-btn"
-              disabled={busyToolbar}
-              onclick={() => (confirmingDeleteArticle = false)}
+              class:active={editingThemes}
+              aria-expanded={editingThemes}
+              onclick={() => (editingThemes = !editingThemes)}
             >
-              Cancel
+              BCS Themes ({article.themes.length})
             </button>
-          </div>
-        {:else}
-          <button
-            type="button"
-            class="tool-btn danger-outline"
-            disabled={busyToolbar}
-            onclick={() => (confirmingDeleteArticle = true)}
-          >
-            Delete
-          </button>
+          {/if}
+
+          {#if confirmingDeleteArticle}
+            <div class="delete-confirm">
+              <span class="confirm-text">Delete?</span>
+              <button
+                type="button"
+                class="tool-btn danger"
+                disabled={busyToolbar}
+                onclick={handleConfirmDeleteArticle}
+              >
+                Confirm Delete
+              </button>
+              <button
+                type="button"
+                class="tool-btn"
+                disabled={busyToolbar}
+                onclick={() => (confirmingDeleteArticle = false)}
+              >
+                Cancel
+              </button>
+            </div>
+          {:else}
+            <button
+              type="button"
+              class="tool-btn danger-outline"
+              disabled={busyToolbar}
+              onclick={() => (confirmingDeleteArticle = true)}
+            >
+              Delete
+            </button>
+          {/if}
         {/if}
       </div>
     </div>
 
-    {#if editingThemes && themes.length > 0}
+    {#if canEditArticle && editingThemes && themes.length > 0}
       <div class="theme-editor-bar" role="group" aria-label="Edit article BCS themes">
         <span class="theme-editor-label">Tag BCS Essay Themes:</span>
         {#each themes as t (t.id)}
@@ -1280,10 +1311,39 @@
               {/if}
             {/each}
           </div>
+
+          <footer class="article-footer" aria-label="Article reading actions">
+            <button
+              type="button"
+              class="footer-btn"
+              class:primary={!article.is_read}
+              class:active={article.is_read}
+              disabled={busyToolbar}
+              onclick={handleBottomToggleRead}
+            >
+              {article.is_read ? "✓ Read (Mark Unread)" : "Mark as Read"}
+            </button>
+
+            <button
+              type="button"
+              class="footer-btn secondary"
+              onclick={onBack}
+            >
+              Explore Other Articles
+            </button>
+          </footer>
         {/if}
       </article>
 
       <div class="sidebar-column">
+        {#if !isAuthenticated}
+          <div class="visitor-notes-prompt">
+            <span>Notes are saved locally in this browser.</span>
+            <button type="button" class="visitor-sync-link" onclick={() => onOpenAuth("signup")}>
+              Sign up to sync
+            </button>
+          </div>
+        {/if}
         <NotesSidebar
           annotations={article.annotations}
           {themes}
@@ -1876,11 +1936,91 @@
     color: #ffffff;
   }
 
+  .article-footer {
+    margin-top: 28px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .footer-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 16px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--ink);
+    font-size: 0.88rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .footer-btn:hover:not(:disabled) {
+    border-color: var(--brand);
+    color: var(--brand);
+  }
+
+  .footer-btn.primary {
+    background: var(--brand);
+    border-color: var(--brand);
+    color: #ffffff;
+  }
+
+  .footer-btn.primary:hover:not(:disabled) {
+    filter: brightness(1.06);
+    color: #ffffff;
+  }
+
+  .footer-btn.active {
+    background: var(--brand-soft);
+    border-color: var(--brand);
+    color: var(--brand);
+  }
+
+  .footer-btn:disabled {
+    opacity: 0.68;
+    cursor: progress;
+  }
+
   .sidebar-column {
     position: sticky;
     top: 16px;
     max-height: calc(100vh - 32px);
     overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .visitor-notes-prompt {
+    padding: 9px 12px;
+    border: 1px solid var(--brand);
+    border-radius: 8px;
+    background: var(--brand-soft);
+    font-size: 0.82rem;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .visitor-sync-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--brand);
+    font-weight: 700;
+    font-size: 0.82rem;
+    text-decoration: underline;
+    cursor: pointer;
   }
 
   @media (max-width: 960px) {

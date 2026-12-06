@@ -1,3 +1,4 @@
+import { getAuthHeaders } from "./auth";
 import type { DigestV1, LocalStatus } from "./types";
 
 export async function loadDigest(bustCache = false): Promise<DigestV1> {
@@ -15,8 +16,9 @@ export async function detectLocalMode(timeoutMs = 1500): Promise<LocalStatus | n
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const headers = await getAuthHeaders({ Accept: "application/json" });
     const resp = await fetch("./api/status", {
-      headers: { Accept: "application/json" },
+      headers,
       signal: controller.signal,
     });
     if (!resp.ok) return null;
@@ -33,9 +35,10 @@ export async function detectLocalMode(timeoutMs = 1500): Promise<LocalStatus | n
 }
 
 export async function triggerRefresh(noLlm = false): Promise<{ started: boolean; conflict?: boolean }> {
+  const headers = await getAuthHeaders({ "Content-Type": "application/json" });
   const resp = await fetch("./api/refresh", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({ no_llm: noLlm }),
   });
   if (resp.status === 409) {

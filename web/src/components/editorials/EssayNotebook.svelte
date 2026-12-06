@@ -10,10 +10,18 @@
   } from "../../lib/editorialTypes";
 
   interface Props {
+    isAuthenticated?: boolean;
+    onOpenAuth?: (mode: "signin" | "signup") => void;
     onOpenArticle: (articleId: string, annotationId: string) => void;
   }
 
-  let { onOpenArticle }: Props = $props();
+  let {
+    isAuthenticated = true,
+    onOpenAuth = () => {},
+    onOpenArticle,
+  }: Props = $props();
+
+  let exporting = $state(false);
 
   let themes: BcsThemeMeta[] = $state([]);
   let rawAnnotations: NotebookAnnotationItem[] = $state([]);
@@ -100,6 +108,26 @@
       q: searchQuery.trim() || undefined,
     })
   );
+
+  async function handleExportMarkdown() {
+    if (exporting) return;
+    exporting = true;
+    actionError = null;
+    try {
+      await session.exportNotebookMarkdown(
+        {
+          theme: selectedTheme !== "all" ? selectedTheme : undefined,
+          note_type: selectedNoteType === "all" ? undefined : selectedNoteType,
+          q: searchQuery.trim() || undefined,
+        },
+        themes
+      );
+    } catch (err) {
+      actionError = err instanceof Error ? err.message : "Failed to export Markdown";
+    } finally {
+      exporting = false;
+    }
+  }
 
   function buildNotebookCacheKey(): string {
     return session.buildNotebookCacheKey({
@@ -421,10 +449,33 @@
       </p>
     </div>
 
-    <a href={exportUrl} download="bcs-essay-notebook.md" class="export-link">
-      Export Markdown (.md)
-    </a>
+    <button
+      type="button"
+      class="export-link"
+      data-export-url={exportUrl}
+      disabled={exporting}
+      onclick={() => void handleExportMarkdown()}
+    >
+      {exporting ? "Exporting..." : "Export Markdown (.md)"}
+    </button>
   </div>
+
+  {#if !isAuthenticated}
+    <div class="visitor-notebook-banner" role="region" aria-label="Sync local notes">
+      <div>
+        <strong>Saved locally in this browser.</strong>
+        Create an account or sign in to sync your highlights and study notes across devices.
+      </div>
+      <div class="visitor-banner-actions">
+        <button type="button" class="btn-sm" onclick={() => onOpenAuth("signin")}>
+          Sign In
+        </button>
+        <button type="button" class="btn-sm primary" onclick={() => onOpenAuth("signup")}>
+          Create Account
+        </button>
+      </div>
+    </div>
+  {/if}
 
   <div class="filters-panel">
     <div class="filter-row">
@@ -515,7 +566,7 @@
     <div class="state-card">
       <p class="empty-heading">No highlights or essay notes match these filters.</p>
       <p class="empty-copy">
-        Open an editorial in <strong>BCS Editorials</strong> and click any word or sentence to build
+        Open an editorial in <strong>Editorials</strong> and click any word or sentence to build
         your essay notebook.
       </p>
     </div>
@@ -978,5 +1029,23 @@
     background: var(--crimson);
     border-color: var(--crimson);
     color: #ffffff;
+  }
+
+  .visitor-notebook-banner {
+    padding: 12px 14px;
+    border: 1px solid var(--brand);
+    border-radius: 8px;
+    background: var(--brand-soft);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.87rem;
+  }
+
+  .visitor-banner-actions {
+    display: flex;
+    gap: 8px;
   }
 </style>

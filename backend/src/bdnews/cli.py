@@ -545,5 +545,42 @@ def db_import_sqlite(
     _CONSOLE.print(table)
 
 
+@db_app.command("claim-legacy")
+def db_claim_legacy(
+    email: Annotated[
+        str,
+        typer.Option(
+            "--email",
+            help="Account email to receive unclaimed legacy annotations and study state",
+        ),
+    ],
+    editorials_db: Annotated[
+        Path,
+        typer.Option(
+            "--editorials-db",
+            help="SQLite editorials DB path (when DATABASE_URL is unset)",
+        ),
+    ] = Path("data/editorials.db"),
+) -> None:
+    """Assign any unclaimed pre-multi-user legacy study state & annotations to an existing user."""
+    load_project_env(editorials_db)
+    database_url, unpooled_url = resolve_database_urls()
+    with EditorialStore(
+        editorials_db, database_url=database_url, unpooled_url=unpooled_url
+    ) as store:
+        profile = store.get_user_by_email(email)
+        if profile is None:
+            _CONSOLE.print(
+                f"[red]No user profile found for email {email!r}. "
+                "Sign in at least once first so the profile exists.[/red]"
+            )
+            raise typer.Exit(code=1)
+        counts = store.claim_legacy_data(profile.user_id)
+    _CONSOLE.print(
+        f"[green]Claimed legacy data for {profile.email}: "
+        f"{counts['annotations']} annotations, {counts['study_states']} study states.[/green]"
+    )
+
+
 if __name__ == "__main__":
     app()

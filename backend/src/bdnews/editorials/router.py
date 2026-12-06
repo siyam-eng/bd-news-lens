@@ -12,10 +12,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, HTTPException, Query, Response
 
+from bdnews.auth import AdminUser, AuthService, MemberUser, OptionalUser
 from bdnews.config import Language
 from bdnews.editorials.config import (
     EditorialsConfig,
@@ -59,6 +61,7 @@ from bdnews.editorials.models import (
     PatchAnnotationRequest,
     PatchEditorialRequest,
     PriorityTier,
+    UserProfile,
 )
 from bdnews.editorials.storage import EditorialStore
 from bdnews.editorials.tagger import tag_editorial
@@ -260,14 +263,35 @@ class EditorialsController:
         self.store.close()
 
 
-def create_editorials_router(controller: EditorialsController) -> APIRouter:
+def _resolve_editorial_owner(
+    user: UserProfile, requested_visibility: str | None
+) -> str | None:
+    """Resolve owner_user_id (None = Shared, user_id = Personal) and enforce role rules."""
+    if requested_visibility == "shared":
+        if user.role != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="Only Admins can publish Shared Editorials",
+            )
+        return None
+    if requested_visibility == "personal":
+        return user.user_id
+    return None if user.role == "admin" else user.user_id
+
+
+def create_editorials_router(
+    controller: EditorialsController,
+    auth_service: AuthService | None = None,
+) -> APIRouter:
     """Create the FastAPI APIRouter exposing /api/editorials and /api/annotations endpoints."""
     router = APIRouter(prefix="/api", tags=["editorials"])
     store = controller.store
+    _ = auth_service
 
     @router.get("/editorials/meta", response_model=EditorialsMetaResponse)
-    def get_editorials_meta() -> EditorialsMetaResponse:
+    def get_editorials_meta(user: OptionalUser) -> EditorialsMetaResponse:
         cfg = controller.load_cfg()
+        is_admin = user is not None and user.role == "admin"
         latest_runs, (llm_graded_count, total_articles_count) = controller.get_meta_snapshot()
         themes = [
             EditorialThemeMeta(
@@ -280,7 +304,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         ]
         sources: list[EditorialSourceMeta] = []
         for src in cfg.sources:
-            rec = latest_runs.get(src.id)
+            rec = latest_runs.get(src.id) if is_admin else None
             sources.append(
                 EditorialSourceMeta(
                     id=src.id,
@@ -292,25 +316,28 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
                     last_articles_found=rec.articles_found if rec else 0,
                     last_new_articles=rec.new_articles if rec else 0,
                     last_latency_ms=rec.latency_ms if rec else 0,
-                    last_error=rec.error_message if rec else None,
+                    last_error=rec.error_message if (rec and is_admin) else None,
                 )
             )
         api_key, _, _ = controller.resolve_llm_settings()
         return EditorialsMetaResponse(
             refreshing=controller.state.refreshing,
             last_run_at=controller.state.last_run_at,
-            last_error=controller.state.last_error,
+            last_error=controller.state.last_error if is_admin else None,
             grading=controller.state.grading,
-            llm_grading_available=bool(api_key) or controller._grade_fn is not None,
+            llm_grading_available=(
+                (bool(api_key) or controller._grade_fn is not None) if is_admin else False
+            ),
             llm_graded_count=llm_graded_count,
             total_articles_count=total_articles_count,
-            last_grade_error=controller.state.last_grade_error,
+            last_grade_error=controller.state.last_grade_error if is_admin else None,
             themes=themes,
             sources=sources,
         )
 
     @router.get("/editorials", response_model=EditorialListResponse)
     def list_editorials(
+        user: OptionalUser,
         scope: EditorialScope | None = None,
         source_id: str | None = None,
         theme: str | None = None,
@@ -327,6 +354,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> EditorialListResponse:
         total, articles = store.list_articles(
+            user_id=user.user_id if user is not None else None,
             scope=scope,
             source_id=source_id,
             theme=theme,
@@ -345,7 +373,10 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         return EditorialListResponse(total=total, articles=articles)
 
     @router.post("/editorials/refresh", status_code=202)
-    async def refresh_editorials(response: Response) -> dict[str, bool]:
+    async def refresh_editorials(
+        response: Response,
+        _admin: AdminUser,
+    ) -> dict[str, bool]:
         if (
             controller.lock.locked()
             or controller.state.refreshing
@@ -363,6 +394,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
     @router.post("/editorials/grade", status_code=202)
     async def grade_editorials_endpoint(
         response: Response,
+        _admin: AdminUser,
         payload: Annotated[GradeEditorialsRequest | None, Body()] = None,
     ) -> dict[str, bool]:
         if (
@@ -392,7 +424,9 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
     @router.post("/editorials/manual", status_code=201, response_model=EditorialArticleDetail)
     def create_manual_editorial(
         payload: ManualEditorialRequest,
+        user: MemberUser,
     ) -> EditorialArticleDetail:
+        owner_user_id = _resolve_editorial_owner(user, payload.visibility)
         cfg = controller.load_cfg()
         now_utc = datetime.now(UTC)
 
@@ -449,6 +483,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
                 summary=summary,
                 paragraphs=paragraphs,
                 themes=themes,
+                owner_user_id=owner_user_id,
             )
             controller.invalidate_meta_cache()
             return detail
@@ -459,7 +494,9 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
     async def import_editorial_url(
         payload: ImportUrlRequest,
         response: Response,
+        user: MemberUser,
     ) -> EditorialArticleDetail | ImportUrlPreviewResponse:
+        owner_user_id = _resolve_editorial_owner(user, payload.visibility)
         cfg = controller.load_cfg()
         now_utc = datetime.now(UTC)
 
@@ -481,9 +518,14 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
             response.status_code = 200
             return preview
 
-        article_id, _ = await asyncio.to_thread(
+        article_id = (
+            article_id_for_url(preview.url)
+            if owner_user_id is None
+            else f"personal_{uuid4().hex[:16]}"
+        )
+        saved_id, _ = await asyncio.to_thread(
             store.insert_scraped_article,
-            article_id=article_id_for_url(preview.url),
+            article_id=article_id,
             source_id="url_import",
             source_name=preview.source_name,
             scope=preview.scope,
@@ -499,8 +541,9 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
             paragraphs=preview.paragraphs,
             themes=preview.themes,
             is_manual=False,
+            owner_user_id=owner_user_id,
         )
-        detail = await asyncio.to_thread(store.get_article, article_id)
+        detail = await asyncio.to_thread(store.get_article, saved_id, user_id=user.user_id)
         if detail is None:
             raise HTTPException(status_code=500, detail="Failed to load imported editorial")
         controller.invalidate_meta_cache()
@@ -508,8 +551,11 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         return detail
 
     @router.get("/editorials/{article_id}", response_model=EditorialArticleDetail)
-    def get_editorial(article_id: str) -> EditorialArticleDetail:
-        detail = store.get_article(article_id)
+    def get_editorial(article_id: str, user: OptionalUser) -> EditorialArticleDetail:
+        detail = store.get_article(
+            article_id,
+            user_id=user.user_id if user is not None else None,
+        )
         if detail is None:
             raise HTTPException(status_code=404, detail=f"Editorial {article_id!r} not found")
         return detail
@@ -518,7 +564,29 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
     def patch_editorial(
         article_id: str,
         payload: PatchEditorialRequest,
+        user: MemberUser,
     ) -> EditorialArticleDetail:
+        exists, owner_user_id = store.get_article_owner(article_id)
+        if not exists or (owner_user_id is not None and owner_user_id != user.user_id):
+            raise HTTPException(status_code=404, detail=f"Editorial {article_id!r} not found")
+
+        edits_content = (
+            payload.title is not None
+            or payload.body_markdown is not None
+            or payload.themes is not None
+        )
+        if edits_content:
+            if owner_user_id is None and user.role != "admin":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only Admins can edit Shared Editorials",
+                )
+            if owner_user_id is not None and owner_user_id != user.user_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="You can only edit your own Personal Editorials",
+                )
+
         next_title: str | None = None
         if payload.title is not None:
             next_title = normalize_paragraph(payload.title)
@@ -550,6 +618,7 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
 
         detail = store.update_article(
             article_id,
+            user_id=user.user_id,
             is_read=payload.is_read,
             is_bookmarked=payload.is_bookmarked,
             themes=payload.themes,
@@ -565,7 +634,15 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         return detail
 
     @router.delete("/editorials/{article_id}", status_code=204)
-    def delete_editorial(article_id: str) -> Response:
+    def delete_editorial(article_id: str, user: MemberUser) -> Response:
+        exists, owner_user_id = store.get_article_owner(article_id)
+        if not exists or (owner_user_id is not None and owner_user_id != user.user_id):
+            raise HTTPException(status_code=404, detail=f"Editorial {article_id!r} not found")
+        if owner_user_id is None and user.role != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="Only Admins can delete Shared Editorials",
+            )
         deleted = store.delete_article(article_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Editorial {article_id!r} not found")
@@ -574,12 +651,14 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
 
     @router.get("/annotations", response_model=AnnotationListResponse)
     def list_annotations(
+        user: MemberUser,
         article_id: str | None = None,
         theme: str | None = None,
         note_type: NoteType | None = None,
         q: str | None = None,
     ) -> AnnotationListResponse:
         items = store.list_annotations(
+            user_id=user.user_id,
             article_id=article_id,
             theme=theme,
             note_type=note_type,
@@ -589,12 +668,15 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
 
     @router.get("/annotations/export.md")
     def export_annotations_markdown(
+        user: MemberUser,
         theme: str | None = None,
         note_type: NoteType | None = None,
         q: str | None = None,
     ) -> Response:
         cfg = controller.load_cfg()
-        items = store.list_annotations(theme=theme, note_type=note_type, q=q)
+        items = store.list_annotations(
+            user_id=user.user_id, theme=theme, note_type=note_type, q=q
+        )
         md = render_notebook_markdown(items, cfg.themes_by_id)
         return Response(
             content=md,
@@ -605,9 +687,12 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         )
 
     @router.post("/annotations", status_code=201, response_model=EditorialAnnotation)
-    def create_annotation(payload: CreateAnnotationRequest) -> EditorialAnnotation:
+    def create_annotation(
+        payload: CreateAnnotationRequest,
+        user: MemberUser,
+    ) -> EditorialAnnotation:
         try:
-            return store.create_annotation(payload)
+            return store.create_annotation(payload, user_id=user.user_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -617,8 +702,9 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
     def patch_annotation(
         annotation_id: str,
         payload: PatchAnnotationRequest,
+        user: MemberUser,
     ) -> EditorialAnnotation:
-        updated = store.update_annotation(annotation_id, payload)
+        updated = store.update_annotation(annotation_id, payload, user_id=user.user_id)
         if updated is None:
             raise HTTPException(
                 status_code=404, detail=f"Annotation {annotation_id!r} not found"
@@ -626,8 +712,11 @@ def create_editorials_router(controller: EditorialsController) -> APIRouter:
         return updated
 
     @router.delete("/annotations/{annotation_id}", status_code=204)
-    def delete_annotation(annotation_id: str) -> Response:
-        deleted = store.delete_annotation(annotation_id)
+    def delete_annotation(
+        annotation_id: str,
+        user: MemberUser,
+    ) -> Response:
+        deleted = store.delete_annotation(annotation_id, user_id=user.user_id)
         if not deleted:
             raise HTTPException(
                 status_code=404, detail=f"Annotation {annotation_id!r} not found"

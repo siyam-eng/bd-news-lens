@@ -446,7 +446,15 @@ def test_editorial_store_postgres_list_get_and_cte_update_contracts(monkeypatch)
         [_sample_pg_detail_row(is_read=1, themes_json='["governance_democracy"]', title="Edited")],
     )
     driver.add_handler(
-        lambda sql, _p: "AS annotations_json" in sql and "WITH updated AS" not in sql,
+        lambda sql, _p: "WITH target AS" in sql,
+        [_sample_pg_detail_row(is_read=1)],
+    )
+    driver.add_handler(
+        lambda sql, _p: (
+            "AS annotations_json" in sql
+            and "WITH updated AS" not in sql
+            and "WITH target AS" not in sql
+        ),
         [_sample_pg_detail_row()],
     )
 
@@ -496,34 +504,41 @@ def test_editorial_store_postgres_list_get_and_cte_update_contracts(monkeypatch)
         # Reinstall primary driver for detail & CTE update assertions.
         driver.install(monkeypatch)
 
-        # Detail reads (get_article & get_article_by_url) emit 1-RTT json_agg queries.
+        # Detail reads (get_article & get_article_by_url) for a Member emit 1-RTT json_agg queries.
         driver.executed.clear()
-        detail_id = store.get_article("ed1")
+        detail_id = store.get_article("ed1", user_id="user_1")
         assert detail_id is not None
         assert detail_id.annotation_count == 1
         assert detail_id.annotations[0].quote_text == "Paragraph"
         get_sql, get_params = driver.executed[-1]
         assert "json_agg(" in get_sql
+        assert "n.user_id = %s" in get_sql
         assert "WHERE a.id = %s" in get_sql
-        assert get_params == ("ed1",)
+        assert get_params == ("user_1", "user_1", "ed1", "user_1")
 
-        detail_url = store.get_article_by_url("https://www.thedailystar.net/opinion/editorial/news/ldc")
+        detail_url = store.get_article_by_url(
+            "https://www.thedailystar.net/opinion/editorial/news/ldc",
+            user_id="user_1",
+        )
         assert detail_url is not None and detail_url.id == "ed1"
         url_sql, url_params = driver.executed[-1]
         assert "json_agg(" in url_sql
         assert "WHERE a.url = %s" in url_sql
-        assert url_params == ("https://www.thedailystar.net/opinion/editorial/news/ldc",)
+        assert url_params == (
+            "user_1",
+            "user_1",
+            "https://www.thedailystar.net/opinion/editorial/news/ldc",
+        )
 
         # Metadata-only update_article uses 1-RTT CTE UPDATE ... RETURNING *.
         driver.executed.clear()
         updated = store.update_article(
             "ed1",
-            is_read=True,
+            user_id="user_1",
             themes=["governance_democracy"],
             title="Edited",
         )
         assert updated is not None
-        assert updated.is_read is True
         assert updated.themes == ["governance_democracy"]
         assert updated.title == "Edited"
         assert len(driver.executed) == 1
@@ -531,4 +546,18 @@ def test_editorial_store_postgres_list_get_and_cte_update_contracts(monkeypatch)
         assert "WITH updated AS" in cte_sql
         assert "RETURNING *" in cte_sql
         assert "json_agg(" in cte_sql
-        assert cte_params is not None and cte_params[-1] == "ed1"
+        assert cte_params == ('["governance_democracy"]', "Edited", "ed1", "user_1", "user_1")
+
+        # Study-state toggle (is_read) uses 1-RTT CTE upsert on editorial_study_state.
+        driver.executed.clear()
+        read_updated = store.set_study_state(
+            user_id="user_1",
+            article_id="ed1",
+            is_read=True,
+        )
+        assert read_updated is not None
+        assert read_updated.is_read is True
+        assert len(driver.executed) == 1
+        study_sql, _ = driver.executed[0]
+        assert "INSERT INTO editorial_study_state" in study_sql
+        assert "json_agg(" in study_sql

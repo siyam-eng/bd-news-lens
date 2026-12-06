@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import AdminUsersModal from "./components/AdminUsersModal.svelte";
+  import AuthModal from "./components/AuthModal.svelte";
   import EditorialFeed from "./components/editorials/EditorialFeed.svelte";
   import EditorialReader from "./components/editorials/EditorialReader.svelte";
   import EssayNotebook from "./components/editorials/EssayNotebook.svelte";
@@ -7,12 +9,22 @@
   import Header from "./components/Header.svelte";
   import HealthModal from "./components/HealthModal.svelte";
   import HeroCard from "./components/HeroCard.svelte";
+  import ProfileModal from "./components/ProfileModal.svelte";
   import StoryCard from "./components/StoryCard.svelte";
   import { detectLocalMode, loadDigest, triggerRefresh } from "./lib/api";
-  import type { WorkspaceTab } from "./lib/editorialTypes";
+  import {
+    clearSyncNotice,
+    getAuthState,
+    initAuth,
+    signOut,
+    subscribeAuth,
+    syncVisitorLocalDataToServer,
+  } from "./lib/auth";
+  import type { AuthState, WorkspaceTab } from "./lib/editorialTypes";
   import { filterStories } from "./lib/filters";
   import { getEffectiveScheme, initThemeSync, toggleColorScheme } from "./lib/theme";
   import type { DigestStats, DigestV1, LocalStatus, UILang } from "./lib/types";
+  import { hasVisitorLocalData } from "./lib/visitorStore";
 
   const PAGE_SIZE = 25;
 
@@ -134,6 +146,16 @@
   let query = $state("");
   let visibleCount = $state(PAGE_SIZE);
   let healthOpen = $state(false);
+  let authState: AuthState = $state(getAuthState());
+  let authModalOpen = $state(false);
+  let authModalMode: "signin" | "signup" | "reset" = $state("signin");
+  let profileOpen = $state(false);
+  let adminUsersOpen = $state(false);
+
+  function openAuthModal(mode: "signin" | "signup" | "reset" = "signin") {
+    authModalMode = mode;
+    authModalOpen = true;
+  }
 
   let isReaderWide = $derived(
     workspace === "editorials" && selectedEditorialId !== null && localStatus !== null
@@ -196,10 +218,8 @@
 
   function handleWorkspaceChange(tab: WorkspaceTab) {
     workspace = tab;
-    if (tab !== "editorials") {
-      selectedEditorialId = null;
-      focusAnnotationId = null;
-    }
+    selectedEditorialId = null;
+    focusAnnotationId = null;
     persistNavState(workspace, selectedEditorialId);
   }
 
@@ -214,6 +234,10 @@
     const cleanupTheme = initThemeSync((nextScheme) => {
       scheme = nextScheme;
     });
+    const unsubAuth = subscribeAuth((nextAuth) => {
+      authState = nextAuth;
+    });
+    void initAuth();
 
     const onHashChange = () => {
       const fromHash = parseHashNav(window.location.hash);
@@ -255,6 +279,7 @@
 
     return () => {
       cleanupTheme();
+      unsubAuth();
       window.removeEventListener("hashchange", onHashChange);
     };
   });
@@ -270,12 +295,37 @@
       {localStatus}
       {refreshError}
       {workspace}
+      {authState}
       onWorkspaceChange={handleWorkspaceChange}
       onToggleLang={handleToggleLang}
       onToggleTheme={handleToggleTheme}
       onOpenHealth={() => (healthOpen = true)}
       onRefresh={handleRefresh}
+      onOpenAuth={(mode) => openAuthModal(mode)}
+      onOpenProfile={() => (profileOpen = true)}
+      onOpenAdminUsers={() => (adminUsersOpen = true)}
+      onSignOut={() => void signOut()}
     />
+
+    {#if authState.syncNotice}
+      <div class="sync-notice-banner" role="status">
+        <span>{authState.syncNotice}</span>
+        <div class="sync-notice-actions">
+          {#if authState.isAuthenticated && hasVisitorLocalData()}
+            <button
+              type="button"
+              class="sync-retry-btn"
+              onclick={() => void syncVisitorLocalDataToServer()}
+            >
+              Retry Sync
+            </button>
+          {/if}
+          <button type="button" class="sync-dismiss-btn" onclick={clearSyncNotice}>
+            Dismiss
+          </button>
+        </div>
+      </div>
+    {/if}
 
     {#if workspace === "news"}
       {#if digest}
@@ -340,13 +390,15 @@
           {/if}
         </main>
 
-        <HealthModal
-          open={healthOpen}
-          sourceHealth={digest.source_health}
-          perspectivesMeta={digest.perspectives_meta}
-          {lang}
-          onClose={() => (healthOpen = false)}
-        />
+        {#if authState.isAdmin}
+          <HealthModal
+            open={healthOpen}
+            sourceHealth={digest.source_health}
+            perspectivesMeta={digest.perspectives_meta}
+            {lang}
+            onClose={() => (healthOpen = false)}
+          />
+        {/if}
       {:else if loadError}
         <main class="state-box" role="alert">
           <h1>BD News Lens</h1>
@@ -365,7 +417,7 @@
     {:else if localStatus === null}
       <main class="static-fallback-card" role="region" aria-label="Local mode required">
         <h2>
-          {workspace === "editorials" ? "BCS Editorial Desk" : "Essay Notebook"} requires local mode
+          {workspace === "editorials" ? "Editorials" : "Essay Notebook"} requires local mode
         </h2>
         <p>
           Scraping editorials, importing custom opinion pieces, and saving highlights or vocabulary
@@ -373,26 +425,42 @@
         </p>
       </main>
     {:else if workspace === "editorials"}
-      {#if selectedEditorialId}
-        <EditorialReader
-          articleId={selectedEditorialId}
-          {focusAnnotationId}
-          onBack={() => {
-            selectedEditorialId = null;
-            focusAnnotationId = null;
-            persistNavState("editorials", null);
-          }}
-          onDeleted={() => {
-            selectedEditorialId = null;
-            focusAnnotationId = null;
-            persistNavState("editorials", null);
-          }}
-        />
-      {:else}
-        <EditorialFeed onSelectArticle={(id) => handleOpenEditorial(id, null)} />
-      {/if}
+      {#key `${authState.user?.user_id ?? "visitor"}:${authState.syncRevision}`}
+        {#if selectedEditorialId}
+          <EditorialReader
+            articleId={selectedEditorialId}
+            {focusAnnotationId}
+            isAdmin={authState.isAdmin}
+            isAuthenticated={authState.isAuthenticated}
+            onOpenAuth={(mode) => openAuthModal(mode)}
+            onBack={() => {
+              selectedEditorialId = null;
+              focusAnnotationId = null;
+              persistNavState("editorials", null);
+            }}
+            onDeleted={() => {
+              selectedEditorialId = null;
+              focusAnnotationId = null;
+              persistNavState("editorials", null);
+            }}
+          />
+        {:else}
+          <EditorialFeed
+            isAdmin={authState.isAdmin}
+            isAuthenticated={authState.isAuthenticated}
+            onOpenAuth={(mode) => openAuthModal(mode)}
+            onSelectArticle={(id) => handleOpenEditorial(id, null)}
+          />
+        {/if}
+      {/key}
     {:else}
-      <EssayNotebook onOpenArticle={(articleId, annotationId) => handleOpenEditorial(articleId, annotationId)} />
+      {#key `${authState.user?.user_id ?? "visitor"}:${authState.syncRevision}`}
+        <EssayNotebook
+          isAuthenticated={authState.isAuthenticated}
+          onOpenAuth={(mode) => openAuthModal(mode)}
+          onOpenArticle={(articleId, annotationId) => handleOpenEditorial(articleId, annotationId)}
+        />
+      {/key}
     {/if}
   {:else if loadError}
     <main class="state-box" role="alert">
@@ -404,6 +472,27 @@
       <h1>BD News Lens</h1>
       <p>Loading latest Bangladesh headlines...</p>
     </main>
+  {/if}
+
+  <AuthModal
+    open={authModalOpen}
+    initialMode={authModalMode}
+    onClose={() => (authModalOpen = false)}
+  />
+
+  <ProfileModal
+    open={profileOpen}
+    user={authState.user}
+    authMode={authState.authMode}
+    onClose={() => (profileOpen = false)}
+  />
+
+  {#if authState.isAdmin}
+    <AdminUsersModal
+      open={adminUsersOpen}
+      currentUserId={authState.user?.user_id ?? null}
+      onClose={() => (adminUsersOpen = false)}
+    />
   {/if}
 </div>
 
@@ -469,5 +558,36 @@
   .load-more-btn:hover {
     border-color: var(--brand);
     color: var(--brand);
+  }
+
+  .sync-notice-banner {
+    margin-top: 12px;
+    padding: 9px 14px;
+    border: 1px solid var(--brand);
+    border-radius: 8px;
+    background: var(--brand-soft);
+    color: var(--ink);
+    font-size: 0.86rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .sync-notice-actions {
+    display: flex;
+    gap: 8px;
+  }
+
+  .sync-retry-btn,
+  .sync-dismiss-btn {
+    padding: 4px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 0.8rem;
+    cursor: pointer;
   }
 </style>
