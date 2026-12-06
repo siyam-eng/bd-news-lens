@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import AdminUsersModal from "./components/AdminUsersModal.svelte";
   import AuthModal from "./components/AuthModal.svelte";
+  import BrandLogo from "./components/BrandLogo.svelte";
   import EditorialFeed from "./components/editorials/EditorialFeed.svelte";
   import EditorialReader from "./components/editorials/EditorialReader.svelte";
   import EssayNotebook from "./components/editorials/EssayNotebook.svelte";
@@ -290,6 +291,7 @@
     <Header
       {lang}
       {scheme}
+      generatedAt={digest ? digest.generated_at : null}
       generatedAtBst={digest ? digest.generated_at_bst : "—"}
       stats={digest ? digest.stats : FALLBACK_STATS}
       {localStatus}
@@ -401,11 +403,13 @@
         {/if}
       {:else if loadError}
         <main class="state-box" role="alert">
+          <div class="state-logo"><BrandLogo size={48} /></div>
           <h1>BD News Lens</h1>
           <p>{loadError}</p>
         </main>
       {:else}
         <main class="state-box">
+          <div class="state-logo"><BrandLogo size={48} /></div>
           <h1>BD News Lens</h1>
           <p>Loading latest Bangladesh headlines...</p>
         </main>
@@ -464,11 +468,13 @@
     {/if}
   {:else if loadError}
     <main class="state-box" role="alert">
+      <div class="state-logo"><BrandLogo size={48} /></div>
       <h1>BD News Lens</h1>
       <p>{loadError}</p>
     </main>
   {:else}
     <main class="state-box">
+      <div class="state-logo"><BrandLogo size={48} /></div>
       <h1>BD News Lens</h1>
       <p>Loading latest Bangladesh headlines...</p>
     </main>
@@ -509,6 +515,12 @@
     padding: 40px 20px;
     text-align: center;
     color: var(--muted);
+  }
+
+  .state-logo {
+    display: flex;
+    justify-content: center;
+    margin-bottom: 12px;
   }
 
   .static-fallback-card {

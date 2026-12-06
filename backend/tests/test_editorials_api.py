@@ -234,8 +234,8 @@ def test_editorials_and_annotations_full_rest_contract(tmp_path: Path) -> None:
         exp = client.get("/api/annotations/export.md")
         assert exp.status_code == 200
         assert exp.headers["content-type"].startswith("text/markdown")
-        assert 'filename="bcs-essay-notebook.md"' in exp.headers["content-disposition"]
-        assert "# BCS Essay Notebook" in exp.text
+        assert 'filename="essay-notebook.md"' in exp.headers["content-disposition"]
+        assert "# Essay Notebook" in exp.text
         assert "## Untagged / General" in exp.text
         assert "Updated note body." in exp.text
 

@@ -399,7 +399,7 @@
 
         {#if themes.length > 0}
           <div class="field">
-            <span class="field-label">BCS Essay Themes</span>
+            <span class="field-label">Themes</span>
             <div class="theme-chips">
               {#each themes as theme (theme.id)}
                 {@const active = pasteThemes.includes(theme.id)}
@@ -506,7 +506,7 @@
 
           {#if themes.length > 0}
             <div class="field">
-              <span class="field-label">BCS Essay Themes</span>
+              <span class="field-label">Themes</span>
               <div class="theme-chips">
                 {#each themes as theme (theme.id)}
                   {@const active = previewThemes.includes(theme.id)}

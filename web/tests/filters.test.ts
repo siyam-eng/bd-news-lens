@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { formatBstDateTime } from "../src/lib/dateFormat";
 import {
   filterStories,
   resolveDisplayHeadline,
@@ -139,5 +140,47 @@ describe("filters and URL safety", () => {
     expect(safeUrl("https://www.prothomalo.com/news")).toBe("https://www.prothomalo.com/news");
     expect(safeUrl("javascript:alert(1)")).toBeNull();
     expect(safeUrl("data:text/html,xss")).toBeNull();
+  });
+
+  it("formats dates exclusively in Bangladesh Standard Time with natural day labels and clock times", () => {
+    // 2026-12-06T12:00:00Z == 2026-12-06 18:00:00 BST
+    const nowMs = Date.parse("2026-12-06T12:00:00Z");
+
+    // 2026-12-05T18:30:00Z == 2026-12-06 12:30 AM BST -> same BST calendar day (Today)
+    expect(formatBstDateTime("2026-12-05T18:30:00Z", "en", nowMs)).toBe("Today, 12:30 AM BST");
+
+    // 2026-12-05T17:30:00Z == 2026-12-05 11:30 PM BST -> previous BST calendar day (Yesterday)
+    expect(formatBstDateTime("2026-12-05T17:30:00Z", "en", nowMs)).toBe(
+      "Yesterday, 11:30 PM BST"
+    );
+
+    // 2 days ago in BST: 2026-12-04T08:15:00Z == 2026-12-04 2:15 PM BST
+    expect(formatBstDateTime("2026-12-04T08:15:00Z", "en", nowMs)).toBe(
+      "2 days ago, 2:15 PM BST"
+    );
+
+    // 6 days ago in BST: 2026-11-30T03:05:00Z == 2026-11-30 9:05 AM BST
+    expect(formatBstDateTime("2026-11-30T03:05:00Z", "en", nowMs)).toBe(
+      "6 days ago, 9:05 AM BST"
+    );
+
+    // 7+ days ago same year: formatted as "Nov 28, 8:00 AM BST"
+    expect(formatBstDateTime("2026-11-28T02:00:00Z", "en", nowMs)).toBe(
+      "Nov 28, 8:00 AM BST"
+    );
+
+    // Prior year includes year: "Nov 28, 2025, 8:00 AM BST"
+    expect(formatBstDateTime("2025-11-28T02:00:00Z", "en", nowMs)).toBe(
+      "Nov 28, 2025, 8:00 AM BST"
+    );
+
+    // Bangla labels & digits
+    expect(formatBstDateTime("2026-12-05T18:30:00Z", "bn", nowMs)).toMatch(/^আজ, .+ BST$/);
+    expect(formatBstDateTime("2026-12-05T17:30:00Z", "bn", nowMs)).toMatch(/^গতকাল, .+ BST$/);
+    expect(formatBstDateTime("2026-12-04T08:15:00Z", "bn", nowMs)).toMatch(/^২ দিন আগে, .+ BST$/);
+
+    // Invalid / missing timestamps
+    expect(formatBstDateTime("not-a-date", "en", nowMs)).toBe("");
+    expect(formatBstDateTime(null, "en", nowMs)).toBe("");
   });
 });

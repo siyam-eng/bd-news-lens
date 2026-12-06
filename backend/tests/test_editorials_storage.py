@@ -191,7 +191,7 @@ def test_annotations_bounds_explicit_null_theme_cascade_and_export(tmp_path: Pat
         assert len(notebook_items) == 2
 
         md = render_notebook_markdown(notebook_items, cfg.themes_by_id)
-        assert md.startswith("# BCS Essay Notebook\n")
+        assert md.startswith("# Essay Notebook\n")
         assert "## Economy, LDC & Development" in md
         assert "### Data & Statistics" in md
         assert "## Untagged / General" in md

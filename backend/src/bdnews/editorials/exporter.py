@@ -44,8 +44,8 @@ def render_notebook_markdown(
     annotations: Sequence[NotebookAnnotationItem],
     themes_by_id: Mapping[str, EditorialThemeConfig],
 ) -> str:
-    """Render annotations grouped by BCS Theme (Untagged last) and Note Type."""
-    lines: list[str] = ["# BCS Essay Notebook", ""]
+    """Render annotations grouped by Theme (Untagged last) and Note Type."""
+    lines: list[str] = ["# Essay Notebook", ""]
     if not annotations:
         lines.append("_No annotations matched the current filters._")
         lines.append("")

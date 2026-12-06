@@ -221,4 +221,40 @@ describe("App dual-mode, language toggle, and no_llm degradation", () => {
     expect(meta?.getAttribute("content")).toBe("light dark");
     expect(localStorage.getItem("color-scheme")).toBeNull();
   });
+
+  it("renders the BrandLogo SVG in the masthead across EN <-> বাংলা switches", async () => {
+    const digest = sampleDigest("full");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("digest.json")) {
+          return new Response(JSON.stringify(digest), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      })
+    );
+
+    const { container } = render(App);
+
+    await waitFor(() => {
+      expect(screen.getByText("Central bank tightens policy rate")).toBeTruthy();
+    });
+
+    const brandBlock = container.querySelector(".brand-block");
+    expect(brandBlock).toBeTruthy();
+    const logoSvg = brandBlock?.querySelector("svg.brand-logo");
+    expect(logoSvg).toBeTruthy();
+    expect(logoSvg?.getAttribute("viewBox")).toBe("0 0 64 64");
+    expect(brandBlock?.textContent).toContain("BD News Lens");
+
+    const langBtn = screen.getByRole("button", { name: /Switch interface to Bangla/i });
+    await fireEvent.click(langBtn);
+
+    expect(brandBlock?.querySelector("svg.brand-logo")).toBeTruthy();
+    expect(brandBlock?.textContent).toContain("বিডি নিউজ লেন্স");
+  });
 });

@@ -142,7 +142,7 @@
       <p class="empty-title">No highlights or notes yet.</p>
       <p class="empty-hint">
         Click a word for vocabulary, double-click or Shift+click a sentence, or drag-select any
-        passage to save BCS essay material.
+        passage to save highlights and notes.
       </p>
     </div>
   {:else if filteredAnnotations.length === 0}
@@ -178,7 +178,7 @@
 
               {#if themes.length > 0}
                 <label class="edit-field">
-                  <span class="edit-label">BCS Theme</span>
+                  <span class="edit-label">Theme</span>
                   <select class="edit-input" bind:value={editThemeId}>
                     <option value="">None / General</option>
                     {#each themes as t (t.id)}

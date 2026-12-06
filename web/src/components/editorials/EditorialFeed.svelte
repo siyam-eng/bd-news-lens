@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
+  import { formatBstDateTime } from "../../lib/dateFormat";
   import { getEditorialSession } from "../../lib/editorialSession";
   import { hasVisitorLocalData } from "../../lib/visitorStore";
   import {
@@ -441,13 +442,7 @@
   }
 
   function formatDate(iso: string): string {
-    const parsed = new Date(iso);
-    if (Number.isNaN(parsed.getTime())) return iso;
-    return parsed.toLocaleDateString("en-US", {
-      month: "short",
-      day: "numeric",
-      year: "numeric",
-    });
+    return formatBstDateTime(iso, "en") || iso;
   }
 
   onMount(() => {
@@ -515,7 +510,7 @@
     <div class="desk-heading">
       <h1 class="desk-title">Editorials</h1>
       <p class="desk-sub">
-        Bangladesh &amp; international opinion essays for BCS Written &amp; Viva preparation
+        Bangladesh &amp; international opinion essays and policy commentary
         {#if !loading}
           · <span>{total} {total === 1 ? "editorial" : "editorials"}</span>
         {/if}
@@ -587,7 +582,7 @@
           {okSourceCount}/{enabledSources.length} editorial sources synced
         </span>
         {#if meta.last_run_at}
-          <span class="last-run">Last sync: {meta.last_run_at}</span>
+          <span class="last-run">Last sync: {formatDate(meta.last_run_at)}</span>
         {/if}
       </summary>
 
@@ -843,14 +838,14 @@
 
         <select
           class="filter-select"
-          aria-label="Filter by BCS Paper Fit"
+          aria-label="Filter by Focus Area"
           value={bcsPaper}
           onchange={(e) => {
             bcsPaper = (e.currentTarget as HTMLSelectElement).value as "all" | BcsPaperFit;
             applyFilterChange();
           }}
         >
-          <option value="all">All BCS papers</option>
+          <option value="all">All focus areas</option>
           {#each BCS_PAPER_ORDER as pId (pId)}
             <option value={pId}>{BCS_PAPER_META[pId].label}</option>
           {/each}
@@ -859,7 +854,7 @@
     </div>
 
     {#if themes.length > 0}
-      <div class="theme-filter-row" role="group" aria-label="Filter by BCS Essay Theme">
+      <div class="theme-filter-row" role="group" aria-label="Filter by Theme">
         <button
           type="button"
           class="theme-pill"
@@ -1025,7 +1020,7 @@
                   <strong>{g.author_authority_score}/15</strong>
                 </div>
                 <div class="mark-item">
-                  <span>BCS Essay Craft</span>
+                  <span>Essay Craft</span>
                   <strong>{g.essay_craft_score}/20</strong>
                 </div>
               </div>

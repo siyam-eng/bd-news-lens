@@ -217,7 +217,7 @@
 
       {#if themes.length > 0}
         <label class="field-block">
-          <span class="field-label">BCS Theme (optional)</span>
+          <span class="field-label">Theme (optional)</span>
           <select class="field-select" bind:value={themeId}>
             <option value="">None / General</option>
             {#each themes as theme (theme.id)}

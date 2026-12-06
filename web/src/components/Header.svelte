@@ -1,10 +1,13 @@
 <script lang="ts">
+  import { formatBstDateTime } from "../lib/dateFormat";
   import type { AuthState, WorkspaceTab } from "../lib/editorialTypes";
   import type { DigestStats, LocalStatus, PipelineStage, UILang } from "../lib/types";
+  import BrandLogo from "./BrandLogo.svelte";
 
   interface Props {
     lang: UILang;
     scheme: "light" | "dark";
+    generatedAt?: string | null;
     generatedAtBst: string;
     stats: DigestStats;
     localStatus: LocalStatus | null;
@@ -25,6 +28,7 @@
   let {
     lang,
     scheme,
+    generatedAt = null,
     generatedAtBst,
     stats,
     localStatus,
@@ -64,6 +68,9 @@
     if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
     return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
   });
+  let formattedUpdatedAt = $derived(
+    (generatedAt ? formatBstDateTime(generatedAt, lang) : "") || generatedAtBst
+  );
   let stageText = $derived(
     localStatus
       ? STAGE_LABELS[localStatus.stage]?.[lang] ?? localStatus.stage
@@ -88,14 +95,17 @@
 <header class="masthead">
   <div class="masthead-top">
     <div class="brand-block">
-      <div class="brand-title" lang={lang}>
-        {lang === "bn" ? "বিডি নিউজ লেন্স" : "BD News Lens"}
+      <BrandLogo size={44} />
+      <div class="brand-text">
+        <div class="brand-title" lang={lang}>
+          {lang === "bn" ? "বিডি নিউজ লেন্স" : "BD News Lens"}
+        </div>
+        <p class="brand-sub" lang={lang}>
+          {lang === "bn"
+            ? `বাংলাদেশি বাংলা ও ইংরেজি সংবাদ বিশ্লেষণ · হালনাগাদ: ${formattedUpdatedAt}`
+            : `Bangla & English press coverage across Bangladesh · Updated: ${formattedUpdatedAt}`}
+        </p>
       </div>
-      <p class="brand-sub" lang={lang}>
-        {lang === "bn"
-          ? `বাংলাদেশি বাংলা ও ইংরেজি সংবাদ বিশ্লেষণ · হালনাগাদ: ${generatedAtBst}`
-          : `Bangla & English press coverage across Bangladesh · Updated: ${generatedAtBst}`}
-      </p>
     </div>
 
     <div class="header-controls">
@@ -284,6 +294,16 @@
     gap: 16px;
   }
 
+  .brand-block {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+  }
+
+  .brand-text {
+    min-width: 0;
+  }
+
   .brand-title {
     font-family: var(--font-serif);
     font-size: clamp(1.65rem, 3vw, 2.25rem);
@@ -296,6 +316,12 @@
     margin: 4px 0 0;
     color: var(--muted);
     font-size: 0.9rem;
+  }
+
+  @media (max-width: 520px) {
+    .brand-block {
+      gap: 10px;
+    }
   }
 
   .header-controls {

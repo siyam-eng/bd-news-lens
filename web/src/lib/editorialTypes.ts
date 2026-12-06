@@ -45,7 +45,7 @@ export const PRIORITY_TIER_META: Record<
     id: "must_read",
     label: "Must Read",
     range: "80-100",
-    description: "High-yield for BCS Written Essays, Bangladesh Affairs, or IR",
+    description: "Essential reading for Bangladesh affairs, policy, or international relations",
   },
   high_value: {
     id: "high_value",
@@ -63,7 +63,7 @@ export const PRIORITY_TIER_META: Record<
     id: "skim_later",
     label: "Skim Later",
     range: "0-44",
-    description: "Niche distant-region piece or low BCS exam overlap",
+    description: "Niche topic or lower regional relevance",
   },
 };
 
@@ -184,7 +184,7 @@ export const NOTE_TYPE_META: Record<NoteType, NoteTypeMeta> = {
     id: "note",
     label: "General Note",
     shortLabel: "Note",
-    description: "Personal synthesis, cross-references, and exam reminders",
+    description: "Personal synthesis, cross-references, and reading reminders",
     cssClass: "hl-note",
   },
 };

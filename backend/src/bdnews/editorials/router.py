@@ -682,7 +682,7 @@ def create_editorials_router(
             content=md,
             media_type="text/markdown; charset=utf-8",
             headers={
-                "Content-Disposition": 'attachment; filename="bcs-essay-notebook.md"'
+                "Content-Disposition": 'attachment; filename="essay-notebook.md"'
             },
         )
 

@@ -1,3 +1,5 @@
+import { afterEach } from "vitest";
+
 if (
   typeof globalThis.localStorage === "undefined" ||
   typeof globalThis.localStorage?.clear !== "function"
@@ -37,7 +39,7 @@ if (!document.querySelector('meta[name="color-scheme"]')) {
   document.head.appendChild(meta);
 }
 
-// jsdom does not implement HTMLDialogElement.showModal/close natively
+// jsdom does not implement HTMLDialogElement.showModal/close or window.scrollTo natively
 if (typeof HTMLDialogElement !== "undefined") {
   if (!HTMLDialogElement.prototype.showModal) {
     HTMLDialogElement.prototype.showModal = function () {
@@ -51,3 +53,23 @@ if (typeof HTMLDialogElement !== "undefined") {
     };
   }
 }
+
+if (typeof window !== "undefined") {
+  Object.defineProperty(window, "scrollTo", {
+    value: () => {},
+    configurable: true,
+    writable: true,
+  });
+}
+
+afterEach(() => {
+  if (typeof localStorage !== "undefined" && typeof localStorage.clear === "function") {
+    localStorage.clear();
+  }
+  if (typeof sessionStorage !== "undefined" && typeof sessionStorage.clear === "function") {
+    sessionStorage.clear();
+  }
+  if (typeof window !== "undefined" && window.location.hash) {
+    window.history.replaceState(null, "", "#");
+  }
+});

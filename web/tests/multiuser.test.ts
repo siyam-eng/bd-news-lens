@@ -386,7 +386,7 @@ describe("Multi-user Visitor, Member, and Admin workflows", () => {
     await fireEvent.click(screen.getByText("Climate Adaptation Finance"));
     await screen.findByText(/predictable adaptation grants/i);
     expect(screen.queryByRole("button", { name: "Edit Markdown" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /BCS Themes/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Themes \(/i })).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
 
     // Toggle Read & Read Later -> persisted in localStorage
@@ -821,7 +821,7 @@ describe("Multi-user Visitor, Member, and Admin workflows", () => {
     // Own Personal Editorial CAN be edited/deleted
     await fireEvent.click(screen.getByText("My Personal BCS Draft Essay"));
     await screen.findByRole("button", { name: "Edit Markdown" });
-    expect(screen.getByRole("button", { name: /BCS Themes/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Themes \(/i })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Delete" })).toBeTruthy();
 
     // Shared Editorial CANNOT be edited/deleted by Member
@@ -829,7 +829,7 @@ describe("Multi-user Visitor, Member, and Admin workflows", () => {
     await fireEvent.click(screen.getByText("Climate Adaptation Finance"));
     await screen.findByText(/predictable adaptation grants/i);
     expect(screen.queryByRole("button", { name: "Edit Markdown" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /BCS Themes/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Themes \(/i })).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
 
     // User menu has Profile, NO Manage Users -> open ProfileModal and save profile
@@ -841,7 +841,7 @@ describe("Multi-user Visitor, Member, and Admin workflows", () => {
     await fireEvent.input(within(profileDialog).getByLabelText("Display Name"), {
       target: { value: "Nadia B." },
     });
-    await fireEvent.input(within(profileDialog).getByLabelText("Target Exam / Study Focus (optional)"), {
+    await fireEvent.input(within(profileDialog).getByLabelText("Reading Focus (optional)"), {
       target: { value: "48th BCS Viva" },
     });
     await fireEvent.click(within(profileDialog).getByRole("button", { name: "Save Profile" }));
@@ -945,7 +945,7 @@ describe("Multi-user Visitor, Member, and Admin workflows", () => {
     // Admin can edit & delete Shared Editorial
     await fireEvent.click(screen.getByText("Climate Adaptation Finance"));
     await screen.findByRole("button", { name: "Edit Markdown" });
-    expect(screen.getByRole("button", { name: /BCS Themes/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Themes \(/i })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Delete" })).toBeTruthy();
 
     // Manage Users modal: list, promote, delete

@@ -1,3 +1,4 @@
+import { formatBstDateTime } from "./dateFormat";
 import type { StoryItem, UILang } from "./types";
 
 export interface FilterCriteria {
@@ -112,13 +113,5 @@ export function filterStories(stories: StoryItem[], criteria: FilterCriteria): S
 }
 
 export function formatRelativeTime(isoString: string, lang: UILang): string {
-  const ts = Date.parse(isoString);
-  if (Number.isNaN(ts)) return "";
-  const diffMins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
-  if (diffMins < 1) return lang === "bn" ? "এইমাত্র" : "just now";
-  if (diffMins < 60) return lang === "bn" ? `${diffMins}মি আগে` : `${diffMins}m ago`;
-  const diffHours = Math.floor(diffMins / 60);
-  if (diffHours < 24) return lang === "bn" ? `${diffHours}ঘ আগে` : `${diffHours}h ago`;
-  const diffDays = Math.floor(diffHours / 24);
-  return lang === "bn" ? `${diffDays}দিন আগে` : `${diffDays}d ago`;
+  return formatBstDateTime(isoString, lang);
 }

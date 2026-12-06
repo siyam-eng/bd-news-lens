@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
+  import { formatBstDateTime } from "../../lib/dateFormat";
   import {
     applyLinePrefixEdit,
     applyWrapFormatEdit,
@@ -834,13 +835,7 @@
   }
 
   function formatDate(iso: string): string {
-    const parsed = new Date(iso);
-    if (Number.isNaN(parsed.getTime())) return iso;
-    return parsed.toLocaleDateString("en-US", {
-      month: "short",
-      day: "numeric",
-      year: "numeric",
-    });
+    return formatBstDateTime(iso, "en") || iso;
   }
 </script>
 
@@ -958,7 +953,7 @@
               aria-expanded={editingThemes}
               onclick={() => (editingThemes = !editingThemes)}
             >
-              BCS Themes ({article.themes.length})
+              Themes ({article.themes.length})
             </button>
           {/if}
 
@@ -997,8 +992,8 @@
     </div>
 
     {#if canEditArticle && editingThemes && themes.length > 0}
-      <div class="theme-editor-bar" role="group" aria-label="Edit article BCS themes">
-        <span class="theme-editor-label">Tag BCS Essay Themes:</span>
+      <div class="theme-editor-bar" role="group" aria-label="Edit article themes">
+        <span class="theme-editor-label">Tag Themes:</span>
         {#each themes as t (t.id)}
           {@const active = article.themes.includes(t.id)}
           <button
@@ -1076,7 +1071,7 @@
 
           {#if article.grade}
             {@const g = article.grade}
-            <div class="bcs-grade-card" aria-label="BCS Evaluation Summary">
+            <div class="bcs-grade-card" aria-label="Editorial Evaluation Summary">
               <div class="grade-card-top">
                 <span class="priority-badge {tierCssClass(g.priority_tier)}">
                   {PRIORITY_TIER_META[g.priority_tier].label} · {g.total_score}/100

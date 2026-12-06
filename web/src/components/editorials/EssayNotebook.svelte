@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import { formatBstDateTime } from "../../lib/dateFormat";
   import { getEditorialSession } from "../../lib/editorialSession";
   import {
     NOTE_TYPE_META,
@@ -89,7 +90,7 @@
       sections.push({
         id: "__untagged__",
         label: "Untagged / General",
-        description: "Highlights and vocabulary notes not yet assigned to a BCS theme",
+        description: "Highlights and vocabulary notes not yet assigned to a theme",
         color: "var(--muted)",
         items: untagged,
       });
@@ -268,13 +269,7 @@
   }
 
   function formatDate(iso: string): string {
-    const parsed = new Date(iso);
-    if (Number.isNaN(parsed.getTime())) return iso;
-    return parsed.toLocaleDateString("en-US", {
-      month: "short",
-      day: "numeric",
-      year: "numeric",
-    });
+    return formatBstDateTime(iso, "en") || iso;
   }
 
   onMount(() => {
@@ -337,7 +332,7 @@
           </label>
 
           <label class="edit-field">
-            <span class="edit-label">BCS Theme</span>
+            <span class="edit-label">Theme</span>
             <select class="edit-input" bind:value={editThemeId}>
               <option value="">Untagged / General</option>
               {#each themes as t (t.id)}
@@ -441,8 +436,7 @@
     <div>
       <h1 class="notebook-title">Essay Notebook</h1>
       <p class="notebook-sub">
-        Saved statistics, policy concepts, quotable arguments, and vocabulary organized for BCS
-        essays
+        Saved statistics, policy concepts, quotable arguments, and vocabulary organized by theme
         {#if !loading}
           · <span>{visibleAnnotations.length} {visibleAnnotations.length === 1 ? "note" : "notes"}</span>
         {/if}
@@ -480,10 +474,10 @@
   <div class="filters-panel">
     <div class="filter-row">
       <label class="filter-field">
-        <span class="filter-label">BCS Essay Theme</span>
+        <span class="filter-label">Theme</span>
         <select
           class="filter-select"
-          aria-label="Filter by BCS Essay Theme"
+          aria-label="Filter by Theme"
           value={selectedTheme}
           onchange={(e) => {
             selectedTheme = (e.currentTarget as HTMLSelectElement).value;
@@ -537,7 +531,7 @@
           aria-pressed={viewMode === "grouped"}
           onclick={() => (viewMode = "grouped")}
         >
-          Group by BCS Theme
+          Group by Theme
         </button>
         <button
           type="button"

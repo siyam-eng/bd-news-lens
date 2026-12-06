@@ -187,11 +187,11 @@
       </label>
 
       <label class="field">
-        <span>Target Exam / Study Focus (optional)</span>
+        <span>Reading Focus (optional)</span>
         <input
           type="text"
           bind:value={studyFocus}
-          placeholder="e.g. 47th BCS Written"
+          placeholder="e.g. Policy, Economics, International Affairs"
           maxlength="100"
         />
       </label>

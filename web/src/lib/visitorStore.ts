@@ -245,7 +245,7 @@ export function renderNotebookMarkdownClient(
   annotations: NotebookAnnotationItem[],
   themes: BcsThemeMeta[]
 ): string {
-  const lines: string[] = ["# BCS Essay Notebook", ""];
+  const lines: string[] = ["# Essay Notebook", ""];
   if (annotations.length === 0) {
     lines.push("_No annotations matched the current filters._", "");
     return lines.join("\n");
@@ -302,7 +302,7 @@ export function renderNotebookMarkdownClient(
 
 export function triggerMarkdownDownload(
   content: string,
-  filename = "bcs-essay-notebook.md"
+  filename = "essay-notebook.md"
 ): void {
   if (typeof document === "undefined" || typeof URL === "undefined") return;
   const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
