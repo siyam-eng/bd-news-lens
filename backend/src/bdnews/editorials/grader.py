@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import re
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from google import genai
-from google.genai import types
 from pydantic import BaseModel, Field
 
 from bdnews.config import DEFAULT_ANALYSIS_MODELS
@@ -23,12 +20,15 @@ from bdnews.editorials.models import (
     EditorialGrade,
     PriorityTier,
 )
-from bdnews.pipeline.genai_client import classify_error_cooldown
+from bdnews.pipeline.genai_client import (
+    CooldownStore,
+    ModelTransport,
+    coerce_model_transport,
+    run_structured_batch_cascade,
+)
 
 if TYPE_CHECKING:
     from bdnews.editorials.storage import EditorialStore
-
-_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE | re.DOTALL)
 
 _VALID_AUTHOR_TYPES: set[str] = {
     "editorial_board",
@@ -635,112 +635,6 @@ def _build_llm_grade_prompt(batch: Sequence[EditorialArticleDetail]) -> str:
     )
 
 
-def _is_fast_fail_error(exc: Exception) -> bool:
-    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    if code in {404, 429, 503, 504}:
-        return True
-    msg = str(exc).lower()
-    return any(
-        marker in msg
-        for marker in (
-            "429",
-            "resource_exhausted",
-            "rate limit",
-            "quota",
-            "503",
-            "unavailable",
-            "504",
-            "deadline_exceeded",
-            "404",
-            "not_found",
-            "is no longer available",
-        )
-    )
-
-
-def _is_unsupported_structured_error(exc: Exception) -> bool:
-    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    msg = str(exc).lower()
-    is_400 = code == 400 or "400" in msg or "invalid_argument" in msg
-    return is_400 and any(
-        kw in msg
-        for kw in (
-            "system",
-            "developer instruction",
-            "response_mime_type",
-            "response_schema",
-            "json mode",
-            "structured",
-        )
-    )
-
-
-def _extract_json_text(raw: str) -> str:
-    cleaned = _FENCE_RE.sub("", raw.strip()).strip()
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end > start:
-        return cleaned[start : end + 1]
-    return cleaned
-
-
-def _parse_batch_response(response: Any, model: str) -> list[LLMGradeItem]:
-    parsed = getattr(response, "parsed", None)
-    if isinstance(parsed, BatchEditorialGradeResponse):
-        return parsed.items
-    if isinstance(parsed, dict):
-        return BatchEditorialGradeResponse.model_validate(parsed).items
-    text = getattr(response, "text", None)
-    if not text:
-        raise ValueError(f"Empty response from model {model}")
-    return BatchEditorialGradeResponse.model_validate_json(_extract_json_text(text)).items
-
-
-def _call_grade_batch_with_retries(
-    client: Any,
-    model: str,
-    batch: Sequence[EditorialArticleDetail],
-    retry_delays: tuple[float, ...],
-) -> list[LLMGradeItem]:
-    prompt = _build_llm_grade_prompt(batch)
-    structured_cfg = types.GenerateContentConfig(
-        system_instruction=_LLM_SYSTEM_INSTRUCTION,
-        temperature=0.2,
-        response_mime_type="application/json",
-        response_schema=BatchEditorialGradeResponse,
-    )
-
-    last_exc: Exception | None = None
-    for attempt in range(len(retry_delays) + 1):
-        try:
-            response = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=structured_cfg,
-            )
-            return _parse_batch_response(response, model)
-        except Exception as exc:
-            last_exc = exc
-            if _is_unsupported_structured_error(exc):
-                plain_prompt = f"{_LLM_SYSTEM_INSTRUCTION}\n\n{_PLAIN_JSON_GUIDE}\n\n{prompt}"
-                plain_cfg = types.GenerateContentConfig(temperature=0.2)
-                plain_resp = client.models.generate_content(
-                    model=model,
-                    contents=plain_prompt,
-                    config=plain_cfg,
-                )
-                return _parse_batch_response(plain_resp, model)
-
-            if _is_fast_fail_error(exc) or attempt >= len(retry_delays):
-                raise
-            delay = retry_delays[attempt]
-            if delay > 0:
-                time.sleep(delay)
-
-    assert last_exc is not None
-    raise last_exc
-
-
 def _normalize_llm_item(
     item: LLMGradeItem,
     article: EditorialArticleDetail,
@@ -827,6 +721,8 @@ def grade_editorials_with_llm(
     max_articles: int = 120,
     force_regrade: bool = False,
     client: Any = None,
+    transport: ModelTransport | None = None,
+    cooldown_store: CooldownStore | None = None,
     retry_delays: tuple[float, ...] = (1.0,),
     inter_batch_delay_s: float = 0.3,
     now_utc: datetime | None = None,
@@ -835,7 +731,7 @@ def grade_editorials_with_llm(
     ref_utc = now_utc or datetime.now(UTC)
     store.ensure_heuristic_grades()
 
-    if not api_key and client is None:
+    if not api_key and client is None and transport is None:
         return LLMGradingSummary(
             graded_count=0, skipped_cached=0, api_calls_made=0, model_used=None
         )
@@ -849,63 +745,40 @@ def grade_editorials_with_llm(
             graded_count=0, skipped_cached=llm_count, api_calls_made=0, model_used=None
         )
 
-    active_client = client
-    if active_client is None:
-        active_client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(
-                timeout=timeout_seconds * 1000,
-                retry_options=types.HttpRetryOptions(attempts=1),
-            ),
-        )
-
+    active_transport = coerce_model_transport(
+        transport,
+        client=client,
+        api_key=api_key,
+        timeout_seconds=timeout_seconds,
+    )
     model_cascade = list(models) if models else list(DEFAULT_ANALYSIS_MODELS)
-    cooldowns = store.get_active_model_cooldowns(now_utc=ref_utc)
-    remaining = list(candidates)
-    total_graded = 0
-    total_api_calls = 0
-    model_used: str | None = None
 
-    for model in model_cascade:
-        if not remaining:
-            break
-        if model in cooldowns:
-            continue
+    def _on_match(art: EditorialArticleDetail, item: LLMGradeItem, model: str) -> None:
+        grade = _normalize_llm_item(item, art, model, ref_utc)
+        store.upsert_grade(art.id, grade)
 
-        still_remaining: list[EditorialArticleDetail] = []
-        for idx in range(0, len(remaining), batch_size):
-            if idx > 0 and inter_batch_delay_s > 0:
-                time.sleep(inter_batch_delay_s)
-
-            batch = remaining[idx : idx + batch_size]
-            try:
-                items = _call_grade_batch_with_retries(
-                    active_client, model, batch, retry_delays
-                )
-                total_api_calls += 1
-            except Exception as exc:
-                delta, reason = classify_error_cooldown(exc)
-                store.set_model_cooldown(model, ref_utc + delta, reason, now_utc=ref_utc)
-                still_remaining.extend(remaining[idx:])
-                break
-
-            items_by_id = {item.article_id: item for item in items}
-            for art in batch:
-                item = items_by_id.get(art.id)
-                if item is None:
-                    still_remaining.append(art)
-                    continue
-                grade = _normalize_llm_item(item, art, model, ref_utc)
-                store.upsert_grade(art.id, grade)
-                total_graded += 1
-                model_used = model
-
-        remaining = still_remaining
+    cascade_res = run_structured_batch_cascade(
+        candidates,
+        models=model_cascade,
+        transport=active_transport,
+        cooldown_store=cooldown_store or store,
+        system_instruction=_LLM_SYSTEM_INSTRUCTION,
+        plain_json_guide=_PLAIN_JSON_GUIDE,
+        response_schema=BatchEditorialGradeResponse,
+        prompt_builder=_build_llm_grade_prompt,
+        item_id=lambda art: art.id,
+        response_item_id=lambda item: item.article_id,
+        on_match=_on_match,
+        batch_size=batch_size,
+        retry_delays=retry_delays,
+        inter_batch_delay_s=inter_batch_delay_s,
+        now_utc=ref_utc,
+    )
 
     llm_count, _ = store.get_grading_stats()
     return LLMGradingSummary(
-        graded_count=total_graded,
-        skipped_cached=max(0, llm_count - total_graded),
-        api_calls_made=total_api_calls,
-        model_used=model_used,
+        graded_count=cascade_res.matched_count,
+        skipped_cached=max(0, llm_count - cascade_res.matched_count),
+        api_calls_made=cascade_res.api_calls_made,
+        model_used=cascade_res.last_model_used,
     )

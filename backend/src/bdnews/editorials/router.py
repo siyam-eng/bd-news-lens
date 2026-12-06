@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-import os
 import threading
 import time
 from collections.abc import Callable
@@ -17,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, HTTPException, Query, Response
 
-from bdnews.config import DEFAULT_ANALYSIS_MODELS, Language, load_config
+from bdnews.config import Language
 from bdnews.editorials.config import (
     EditorialsConfig,
     EditorialScope,
@@ -69,6 +68,10 @@ from bdnews.ingest.normalize import (
     parse_published_at,
     truncate_snippet,
 )
+from bdnews.pipeline.genai_client import CooldownStore
+from bdnews.pipeline.genai_client import (
+    resolve_llm_settings as resolve_shared_llm_settings,
+)
 
 DHAKA_TZ = ZoneInfo("Asia/Dhaka")
 
@@ -93,6 +96,7 @@ class EditorialsController:
         llm_config_path: Path | None = None,
         fetch_fn: Callable[..., Any] | None = None,
         grade_fn: Callable[..., Any] | None = None,
+        cooldown_store: CooldownStore | None = None,
         database_url: str | None = None,
         unpooled_url: str | None = None,
     ) -> None:
@@ -103,6 +107,7 @@ class EditorialsController:
             database_url=database_url,
             unpooled_url=unpooled_url,
         )
+        self.cooldown_store: CooldownStore = cooldown_store or self.store
         self.lock = asyncio.Lock()
         self.state = _EditorialsState()
         self.background_tasks: set[asyncio.Task[Any]] = set()
@@ -150,12 +155,7 @@ class EditorialsController:
 
     def resolve_llm_settings(self) -> tuple[str | None, list[str], int]:
         """Resolve (api_key, analysis_models, timeout_seconds) from sources config & env."""
-        if self.llm_config_path is not None and self.llm_config_path.is_file():
-            app_cfg = load_config(self.llm_config_path)
-            api_key = None if app_cfg.llm.no_llm else app_cfg.llm.api_key
-            return (api_key, list(app_cfg.llm.analysis_models), app_cfg.llm.timeout_seconds)
-        raw_key = os.getenv("GEMINI_API_KEY", "").strip() or None
-        return (raw_key, list(DEFAULT_ANALYSIS_MODELS), 60)
+        return resolve_shared_llm_settings(self.llm_config_path)
 
     async def _run_grading_pass(self, *, force_regrade: bool, max_articles: int) -> None:
         api_key, models, timeout_s = self.resolve_llm_settings()
@@ -191,6 +191,7 @@ class EditorialsController:
             timeout_seconds=timeout_s,
             max_articles=max_articles,
             force_regrade=force_regrade,
+            cooldown_store=self.cooldown_store,
         )
 
     async def _execute_refresh(self) -> None:

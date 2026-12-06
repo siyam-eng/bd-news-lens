@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from bdnews.config import load_config
 from bdnews.editorials.router import EditorialsController, create_editorials_router
 from bdnews.models import PipelineStage
+from bdnews.pipeline.genai_client import CompositeCooldownStore, LazySqliteCooldownStore
 from bdnews.pipeline.runner import run_pipeline_async
 
 DHAKA_TZ = ZoneInfo("Asia/Dhaka")
@@ -113,6 +114,16 @@ def create_app(
         database_url=database_url,
         unpooled_url=unpooled_url,
     )
+    if (
+        editorials_controller.store.backend == "sqlite"
+        and db_path != resolved_editorials_db
+    ):
+        editorials_controller.cooldown_store = CompositeCooldownStore(
+            [
+                editorials_controller.store,
+                LazySqliteCooldownStore(db_path, create_on_write=True),
+            ]
+        )
 
     lock = asyncio.Lock()
     state = _ServerState(last_run_at=_read_existing_last_run(export_dir))
@@ -134,6 +145,8 @@ def create_app(
                 if database_url is not None:
                     extra_db_kwargs["database_url"] = database_url
                     extra_db_kwargs["unpooled_url"] = unpooled_url
+                if active_runner is run_pipeline_async:
+                    extra_db_kwargs["cooldown_store"] = editorials_controller.cooldown_store
                 if inspect.iscoroutinefunction(active_runner):
                     await active_runner(
                         config_path=config_path,

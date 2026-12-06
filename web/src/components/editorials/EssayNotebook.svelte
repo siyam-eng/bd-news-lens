@@ -1,21 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import {
-    buildExportMarkdownUrl,
-    deleteAnnotation,
-    listAnnotations,
-    updateAnnotation,
-  } from "../../lib/editorialApi";
-  import {
-    fetchMetaCached,
-    getCachedMeta,
-    getCachedNotebook,
-    invalidateNotebookCaches,
-    patchCachedArticleSummary,
-    prefetchArticle,
-    removeCachedArticle,
-    setCachedNotebook,
-  } from "../../lib/editorialCache";
+  import { getEditorialSession } from "../../lib/editorialSession";
   import {
     NOTE_TYPE_META,
     NOTE_TYPE_ORDER,
@@ -46,9 +31,9 @@
   let editThemeId = $state("");
   let editNoteBody = $state("");
   let confirmingDeleteId: string | null = $state(null);
-  let busyId: string | null = $state(null);
   let actionError: string | null = $state(null);
 
+  const session = getEditorialSession();
   let requestSeq = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
@@ -106,7 +91,7 @@
   });
 
   let exportUrl = $derived(
-    buildExportMarkdownUrl({
+    session.buildExportMarkdownUrl({
       theme:
         selectedTheme !== "all" && selectedTheme !== "untagged"
           ? selectedTheme
@@ -117,17 +102,17 @@
   );
 
   function buildNotebookCacheKey(): string {
-    return JSON.stringify({
+    return session.buildNotebookCacheKey({
       theme: selectedTheme,
       noteType: selectedNoteType,
-      q: searchQuery.trim(),
+      q: searchQuery,
     });
   }
 
   async function loadNotebook() {
     const seq = ++requestSeq;
     const cacheKey = buildNotebookCacheKey();
-    const cached = getCachedNotebook(cacheKey);
+    const cached = session.getCachedNotebook(cacheKey);
     error = null;
     if (cached) {
       rawAnnotations = cached;
@@ -139,17 +124,19 @@
       loading = true;
     }
     try {
-      const resp = await listAnnotations({
-        theme:
-          selectedTheme !== "all" && selectedTheme !== "untagged"
-            ? selectedTheme
-            : undefined,
-        note_type: selectedNoteType === "all" ? undefined : selectedNoteType,
-        q: searchQuery.trim() || undefined,
-      });
+      const items = await session.loadNotebook(
+        {
+          theme:
+            selectedTheme !== "all" && selectedTheme !== "untagged"
+              ? selectedTheme
+              : undefined,
+          note_type: selectedNoteType === "all" ? undefined : selectedNoteType,
+          q: searchQuery.trim() || undefined,
+        },
+        cacheKey
+      );
       if (destroyed || seq !== requestSeq) return;
-      rawAnnotations = resp.annotations;
-      setCachedNotebook(cacheKey, resp.annotations);
+      rawAnnotations = items;
     } catch (err) {
       if (destroyed || seq !== requestSeq) return;
       error = err instanceof Error ? err.message : "Failed to load notebook annotations";
@@ -189,80 +176,67 @@
 
   function saveEdit(e: SubmitEvent, id: string) {
     e.preventDefault();
-    const snapshot = rawAnnotations.find((item) => item.id === id);
-    if (!snapshot) return;
-
+    const cacheKey = buildNotebookCacheKey();
+    const snapshot = rawAnnotations.find((item) => item.id === id) ?? null;
     const payload = {
       note_type: editNoteType,
       theme_id: editThemeId ? editThemeId : null,
       note_body: editNoteBody.trim(),
     };
-    const optimisticItem: NotebookAnnotationItem = {
-      ...snapshot,
-      note_type: payload.note_type,
-      theme_id: payload.theme_id,
-      note_body: payload.note_body,
-      updated_at: new Date().toISOString(),
-    };
-
-    rawAnnotations = rawAnnotations.map((item) => (item.id === id ? optimisticItem : item));
     editingId = null;
     actionError = null;
-    invalidateNotebookCaches();
-    removeCachedArticle(snapshot.article_id);
 
-    void updateAnnotation(id, payload)
-      .then((updated) => {
-        if (destroyed) return;
-        rawAnnotations = rawAnnotations.map((item) =>
-          item.id === id
-            ? {
-                ...item,
-                note_type: updated.note_type,
-                theme_id: updated.theme_id,
-                note_body: updated.note_body,
-                updated_at: updated.updated_at,
-              }
-            : item
-        );
-        setCachedNotebook(buildNotebookCacheKey(), rawAnnotations);
-      })
-      .catch((err) => {
-        if (destroyed) return;
-        rawAnnotations = rawAnnotations.map((item) => (item.id === id ? snapshot : item));
-        actionError = err instanceof Error ? err.message : "Failed to update note";
-      });
+    void session.updateNotebookAnnotation(id, payload, cacheKey, rawAnnotations).then((res) => {
+      if (destroyed) return;
+      if (!res.ok) {
+        actionError = res.error ?? "Failed to update note";
+        if (cacheKey === buildNotebookCacheKey() && !session.getCachedNotebook(cacheKey)) {
+          if (snapshot) {
+            rawAnnotations = rawAnnotations.map((item) => (item.id === id ? snapshot : item));
+          }
+          void loadNotebook();
+        }
+      }
+    });
   }
 
   function confirmDelete(id: string) {
+    const cacheKey = buildNotebookCacheKey();
     const snapshotIndex = rawAnnotations.findIndex((item) => item.id === id);
-    if (snapshotIndex === -1) return;
-    const snapshot = rawAnnotations[snapshotIndex];
-
-    const remaining = rawAnnotations.filter((item) => item.id !== id);
-    rawAnnotations = remaining;
+    const snapshot = snapshotIndex !== -1 ? rawAnnotations[snapshotIndex] : null;
+    const prevNeighborId = snapshotIndex > 0 ? rawAnnotations[snapshotIndex - 1].id : null;
+    const nextNeighborId =
+      snapshotIndex !== -1 && snapshotIndex + 1 < rawAnnotations.length
+        ? rawAnnotations[snapshotIndex + 1].id
+        : null;
     if (confirmingDeleteId === id) confirmingDeleteId = null;
     if (editingId === id) editingId = null;
     actionError = null;
-    invalidateNotebookCaches();
-    removeCachedArticle(snapshot.article_id);
-    const remainingForArticle = remaining.filter(
-      (item) => item.article_id === snapshot.article_id
-    ).length;
-    patchCachedArticleSummary(snapshot.article_id, { annotation_count: remainingForArticle });
 
-    void deleteAnnotation(id)
-      .then(() => {
-        if (destroyed) return;
-        setCachedNotebook(buildNotebookCacheKey(), rawAnnotations);
-      })
-      .catch((err) => {
-        if (destroyed) return;
-        const restored = [...rawAnnotations];
-        restored.splice(Math.min(snapshotIndex, restored.length), 0, snapshot);
-        rawAnnotations = restored;
-        actionError = err instanceof Error ? err.message : "Failed to delete note";
-      });
+    void session.deleteNotebookAnnotation(id, cacheKey, rawAnnotations).then((res) => {
+      if (destroyed) return;
+      if (!res.ok) {
+        actionError = res.error ?? "Failed to delete note";
+        if (cacheKey === buildNotebookCacheKey() && !session.getCachedNotebook(cacheKey)) {
+          if (snapshot && !rawAnnotations.some((item) => item.id === snapshot.id)) {
+            const restored = [...rawAnnotations];
+            const prevIdx =
+              prevNeighborId !== null ? restored.findIndex((item) => item.id === prevNeighborId) : -1;
+            const nextIdx =
+              nextNeighborId !== null ? restored.findIndex((item) => item.id === nextNeighborId) : -1;
+            if (prevIdx !== -1) {
+              restored.splice(prevIdx + 1, 0, snapshot);
+            } else if (nextIdx !== -1) {
+              restored.splice(nextIdx, 0, snapshot);
+            } else {
+              restored.splice(Math.min(snapshotIndex, restored.length), 0, snapshot);
+            }
+            rawAnnotations = restored;
+          }
+          void loadNotebook();
+        }
+      }
+    });
   }
 
   function formatDate(iso: string): string {
@@ -276,14 +250,25 @@
   }
 
   onMount(() => {
-    const existingMeta = getCachedMeta();
+    const existingMeta = session.getCachedMeta();
     if (existingMeta) {
       themes = existingMeta.themes;
     }
+    const unsubscribe = session.subscribe(() => {
+      if (destroyed) return;
+      const latestMeta = session.getCachedMeta();
+      if (latestMeta) {
+        themes = latestMeta.themes;
+      }
+      const cached = session.getCachedNotebook(buildNotebookCacheKey());
+      if (cached && !loading) {
+        rawAnnotations = cached;
+      }
+    });
     void (async () => {
       try {
         const [meta] = await Promise.all([
-          fetchMetaCached().catch(() => null),
+          session.fetchMeta().catch(() => null),
           loadNotebook(),
         ]);
         if (!destroyed && meta) {
@@ -296,6 +281,7 @@
         }
       }
     })();
+    return unsubscribe;
   });
 
   onDestroy(() => {
@@ -342,13 +328,12 @@
           <button
             type="button"
             class="btn-sm"
-            disabled={busyId === item.id}
             onclick={() => (editingId = null)}
           >
             Cancel
           </button>
-          <button type="submit" class="btn-sm primary" disabled={busyId === item.id}>
-            {busyId === item.id ? "Saving..." : "Save"}
+          <button type="submit" class="btn-sm primary">
+            Save
           </button>
         </div>
       </form>
@@ -371,15 +356,13 @@
             <button
               type="button"
               class="btn-sm danger"
-              disabled={busyId === item.id}
               onclick={() => confirmDelete(item.id)}
             >
-              {busyId === item.id ? "Deleting..." : "Confirm"}
+              Confirm
             </button>
             <button
               type="button"
               class="btn-sm"
-              disabled={busyId === item.id}
               onclick={() => (confirmingDeleteId = null)}
             >
               Cancel
@@ -410,8 +393,8 @@
         <button
           type="button"
           class="source-citation-btn"
-          onmouseenter={() => prefetchArticle(item.article_id)}
-          onfocusin={() => prefetchArticle(item.article_id)}
+          onmouseenter={() => session.prefetchArticle(item.article_id)}
+          onfocusin={() => session.prefetchArticle(item.article_id)}
           onclick={() => onOpenArticle(item.article_id, item.id)}
         >
           <span class="citation-title">{item.article_title}</span>

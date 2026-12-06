@@ -7,6 +7,8 @@ import sqlite3
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,6 +18,49 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 DbBackend = Literal["postgres", "sqlite"]
+
+MODEL_COOLDOWN_CONFLICT_UPDATE = (
+    "cooldown_until = CASE "
+    "WHEN EXCLUDED.cooldown_until > model_cooldowns.cooldown_until "
+    "THEN EXCLUDED.cooldown_until ELSE model_cooldowns.cooldown_until END, "
+    "reason = CASE "
+    "WHEN EXCLUDED.cooldown_until > model_cooldowns.cooldown_until "
+    "THEN EXCLUDED.reason ELSE model_cooldowns.reason END, "
+    "updated_at = CASE "
+    "WHEN EXCLUDED.updated_at > model_cooldowns.updated_at "
+    "THEN EXCLUDED.updated_at ELSE model_cooldowns.updated_at END"
+)
+
+
+@dataclass(frozen=True)
+class TableSpec:
+    """Declarative schema metadata co-located with store DDL for verification & import."""
+
+    name: str
+    columns: tuple[str, ...]
+    conflict_cols: tuple[str, ...]
+    byte_cols: frozenset[str] = frozenset()
+    legacy_source_tables: tuple[str, ...] = ()
+    on_conflict_update: str | None = None
+
+
+def to_iso_utc(dt: datetime) -> str:
+    """Format a datetime as an ISO-8601 UTC string with trailing 'Z'."""
+    aware = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return aware.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def from_iso_utc(value: str) -> datetime:
+    """Parse an ISO-8601 UTC timestamp string (accepting 'Z' or explicit offsets)."""
+    normalized = value.replace("Z", "+00:00").replace("z", "+00:00")
+    parsed = datetime.fromisoformat(normalized)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+_to_iso_utc = to_iso_utc
+_from_iso_utc = from_iso_utc
 
 
 def load_project_env(anchor_path: Path | None = None) -> None:
@@ -65,6 +110,45 @@ def resolve_database_urls(
         unpooled = pooled
 
     return (pooled, unpooled)
+
+
+def resolve_store_target(
+    db_path: Path | str | None = None,
+    *,
+    database_url: str | None = None,
+    unpooled_url: str | None = None,
+) -> tuple[Path | None, str | None, str | None]:
+    """Resolve (db_path, database_url, unpooled_url) without reading environment variables."""
+    effective_path: Path | None = None
+    raw_url = database_url
+    if isinstance(db_path, str) and is_postgres_url(db_path):
+        raw_url = db_path
+    elif db_path is not None:
+        effective_path = Path(db_path)
+
+    if is_postgres_url(raw_url):
+        assert raw_url is not None
+        pooled = raw_url.strip()
+        direct = (
+            unpooled_url.strip()
+            if is_postgres_url(unpooled_url) and unpooled_url is not None
+            else pooled
+        )
+        return (effective_path, pooled, direct)
+
+    return (effective_path, None, None)
+
+
+def json_array_contains_expr(column: str, backend: DbBackend) -> str:
+    """Return a SQL predicate matching when a JSON array column contains parameter '?'."""
+    if backend == "postgres":
+        return (
+            f"EXISTS (SELECT 1 FROM jsonb_array_elements_text({column}::jsonb) AS elem "
+            "WHERE elem = ?)"
+        )
+    if backend == "sqlite":
+        return f"EXISTS (SELECT 1 FROM json_each({column}) WHERE value = ?)"
+    raise ValueError(f"Unsupported database backend: {backend!r}")
 
 
 def translate_qmark_to_pyformat(sql: str) -> str:
@@ -183,21 +267,21 @@ class Database:
 
     def __init__(
         self,
-        db_path: Path | None = None,
+        db_path: Path | str | None = None,
         *,
         database_url: str | None = None,
         unpooled_url: str | None = None,
     ) -> None:
-        if is_postgres_url(database_url):
+        effective_path, effective_url, effective_unpooled = resolve_store_target(
+            db_path,
+            database_url=database_url,
+            unpooled_url=unpooled_url,
+        )
+        if effective_url is not None:
             self.backend: DbBackend = "postgres"
-            assert database_url is not None
-            self.database_url: str | None = database_url.strip()
-            self.unpooled_url: str | None = (
-                unpooled_url.strip()
-                if is_postgres_url(unpooled_url) and unpooled_url is not None
-                else self.database_url
-            )
-            self.db_path = db_path
+            self.database_url: str | None = effective_url
+            self.unpooled_url: str | None = effective_unpooled
+            self.db_path = effective_path
             self._lock: threading.Lock | None = None
             self._sqlite_conn: sqlite3.Connection | None = None
             self._pool: ConnectionPool[Any] | None = ConnectionPool(
@@ -218,12 +302,12 @@ class Database:
                 open=True,
             )
         else:
-            if db_path is None:
+            if effective_path is None:
                 raise ValueError("db_path is required when database_url is not configured")
             self.backend = "sqlite"
             self.database_url = None
             self.unpooled_url = None
-            self.db_path = Path(db_path)
+            self.db_path = effective_path
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._pool = None
             self._lock = threading.Lock()
@@ -234,6 +318,10 @@ class Database:
                 self._sqlite_conn.execute("PRAGMA foreign_keys=ON;")
                 self._sqlite_conn.execute("PRAGMA busy_timeout=5000;")
                 self._sqlite_conn.commit()
+
+    def json_array_contains_expr(self, column: str) -> str:
+        """Return a dialect-appropriate SQL predicate checking JSON array membership."""
+        return json_array_contains_expr(column, self.backend)
 
     def run_ddl(self, statements: Sequence[str]) -> None:
         """Execute schema DDL statements on direct connection (Postgres) or SQLite."""
@@ -354,3 +442,124 @@ class Database:
             with self._lock:
                 self._sqlite_conn.close()
                 self._sqlite_conn = None
+
+
+def _read_pg_count(pg_conn: Any, table_name: str) -> int:
+    row = pg_conn.execute(f"SELECT COUNT(*) AS cnt FROM {table_name}").fetchone()
+    if row is None:
+        return 0
+    if isinstance(row, Mapping):
+        if "cnt" in row:
+            return int(row["cnt"])
+        return int(next(iter(row.values())))
+    return int(row[0])
+
+
+def _extract_sqlite_row_values(
+    row: Any,
+    columns: Sequence[str],
+    byte_cols: frozenset[str],
+) -> list[Any]:
+    if isinstance(row, (sqlite3.Row, Mapping)):
+        raw_values = [row[col] for col in columns]
+    else:
+        raw_values = list(row)
+    if not byte_cols:
+        return raw_values
+    return [
+        bytes(val) if (col in byte_cols and val is not None) else val
+        for col, val in zip(columns, raw_values, strict=True)
+    ]
+
+
+def verify_postgres_schema(
+    unpooled_url: str,
+    table_specs: Sequence[TableSpec],
+    *,
+    connect_timeout: int = 15,
+) -> list[tuple[str, int]]:
+    """Verify Postgres schema tables exist over unpooled_url and return (table, count) rows."""
+    if not is_postgres_url(unpooled_url):
+        raise ValueError("unpooled_url must be a PostgreSQL connection URI")
+
+    unique_names = list(dict.fromkeys(spec.name for spec in table_specs))
+    counts: list[tuple[str, int]] = []
+    with psycopg.connect(unpooled_url, connect_timeout=connect_timeout) as conn:
+        for name in unique_names:
+            counts.append((name, _read_pg_count(conn, name)))
+    return counts
+
+
+def copy_sqlite_table(
+    src_conn: sqlite3.Connection,
+    pg_conn: Any,
+    spec: TableSpec,
+) -> tuple[int, int]:
+    """Copy all rows from a SQLite table (or legacy fallback) into Postgres via TableSpec."""
+    src_table: str | None = None
+    for candidate in (spec.name, *spec.legacy_source_tables):
+        exists = src_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (candidate,),
+        ).fetchone()
+        if exists is not None:
+            src_table = candidate
+            break
+
+    if src_table is None:
+        return (0, _read_pg_count(pg_conn, spec.name))
+
+    col_list = ", ".join(spec.columns)
+    src_rows = src_conn.execute(f"SELECT {col_list} FROM {src_table}").fetchall()
+    if not src_rows:
+        return (0, _read_pg_count(pg_conn, spec.name))
+
+    placeholders = ", ".join("%s" for _ in spec.columns)
+    conflict_target = ", ".join(spec.conflict_cols)
+    conflict_clause = (
+        f"ON CONFLICT ({conflict_target}) DO UPDATE SET {spec.on_conflict_update}"
+        if spec.on_conflict_update
+        else f"ON CONFLICT ({conflict_target}) DO NOTHING"
+    )
+    insert_sql = f"INSERT INTO {spec.name} ({col_list}) VALUES ({placeholders}) {conflict_clause}"
+
+    batch_params = [
+        _extract_sqlite_row_values(row, spec.columns, spec.byte_cols)
+        for row in src_rows
+    ]
+    before_count = _read_pg_count(pg_conn, spec.name)
+    with pg_conn.cursor() as cur:
+        cur.executemany(insert_sql, batch_params)
+
+    after_count = _read_pg_count(pg_conn, spec.name)
+    return (max(0, after_count - before_count), after_count)
+
+
+def import_sqlite_to_postgres(
+    unpooled_url: str,
+    sources: Sequence[tuple[Path, Sequence[TableSpec]]],
+    *,
+    connect_timeout: int = 30,
+) -> list[tuple[str, int, int]]:
+    """Idempotently copy tables from one or more SQLite DBs into Postgres over unpooled_url."""
+    if not is_postgres_url(unpooled_url):
+        raise ValueError("unpooled_url must be a PostgreSQL connection URI")
+
+    aggregated: dict[str, tuple[int, int]] = {}
+    with psycopg.connect(unpooled_url, connect_timeout=connect_timeout) as pg_conn:
+        for sqlite_path, specs in sources:
+            db_file = Path(sqlite_path)
+            if not db_file.is_file():
+                continue
+            src_conn = sqlite3.connect(db_file)
+            src_conn.row_factory = sqlite3.Row
+            try:
+                for spec in specs:
+                    inserted, total = copy_sqlite_table(src_conn, pg_conn, spec)
+                    prev_inserted, _ = aggregated.get(spec.name, (0, 0))
+                    aggregated[spec.name] = (prev_inserted + inserted, total)
+            finally:
+                src_conn.close()
+        pg_conn.commit()
+
+    return [(name, ins, total) for name, (ins, total) in aggregated.items()]

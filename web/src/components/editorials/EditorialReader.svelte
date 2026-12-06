@@ -1,33 +1,19 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import {
+    applyLinePrefixEdit,
+    applyWrapFormatEdit,
     findSentenceBounds,
     findWordBounds,
-    resolveParagraphOffset,
-  } from "../../lib/annotations";
-  import {
+    normalizeEditorialParagraph,
     parseMarkdownBlock,
+    resolveParagraphOffset,
     segmentFormattedParagraph,
+    splitIntoEditorialParagraphs,
     type FormattedParagraphSegment,
-  } from "../../lib/markdown";
-  import {
-    createAnnotation,
-    deleteAnnotation,
-    deleteEditorial,
-    updateAnnotation,
-    updateEditorial,
-  } from "../../lib/editorialApi";
-  import {
-    fetchMetaCached,
-    getCachedArticle,
-    getCachedMeta,
-    getEditorialCached,
-    invalidateNotebookCaches,
-    patchCachedArticleSummary,
-    reanchorAnnotationsLocally,
-    removeCachedArticleEverywhere,
-    setCachedArticle,
-  } from "../../lib/editorialCache";
+    type TextEditResult,
+  } from "../../lib/editorialText";
+  import { getEditorialSession } from "../../lib/editorialSession";
   import {
     ANALYTICAL_MODE_META,
     AUTHOR_TYPE_META,
@@ -111,55 +97,28 @@
   let editorTab: "write" | "preview" = $state("write");
   let editTitle = $state("");
   let editBody = $state("");
-  let savingMarkdown = $state(false);
   let editTextareaEl: HTMLTextAreaElement | undefined = $state();
   let confirmingDeleteArticle = $state(false);
   let busyToolbar = $state(false);
-  let pendingSyncCount = $state(0);
-  let justSynced = $state(false);
+
+  const session = getEditorialSession();
+  const initialSync = session.getSyncState();
+  let pendingSyncCount = $state(initialSync.pendingSyncCount);
+  let justSynced = $state(initialSync.justSynced);
 
   let activeAnnotationId: string | null = $state(null);
   let pulsingAnnotationId: string | null = $state(null);
 
   let draft: PendingDraft | null = $state(null);
-  let savingAnnotation = $state(false);
   let popoverError: string | null = $state(null);
 
   let readerCanvasEl: HTMLElement | undefined = $state();
   let pulseTimer: ReturnType<typeof setTimeout> | null = null;
-  let syncSavedTimer: ReturnType<typeof setTimeout> | null = null;
   let selectionTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let justHandledSelection = false;
+  let destroyed = false;
   let loadSeq = 0;
-  let readRev = 0;
-  let bookmarkRev = 0;
-  let themesRev = 0;
-
-  const pendingCreates = new Map<string, Promise<EditorialAnnotation>>();
-  const tempToRealId = new Map<string, string>();
-  const cancelledTempIds = new Set<string>();
-  const pendingTempEdits = new Map<string, UpdateAnnotationInput>();
-
-  function beginSync() {
-    if (syncSavedTimer !== null) {
-      clearTimeout(syncSavedTimer);
-      syncSavedTimer = null;
-    }
-    justSynced = false;
-    pendingSyncCount += 1;
-  }
-
-  function endSync() {
-    pendingSyncCount = Math.max(0, pendingSyncCount - 1);
-    if (pendingSyncCount === 0) {
-      justSynced = true;
-      if (syncSavedTimer !== null) clearTimeout(syncSavedTimer);
-      syncSavedTimer = setTimeout(() => {
-        justSynced = false;
-      }, 1500);
-    }
-  }
 
   let themeMap = $derived(new Map(themes.map((t) => [t.id, t])));
 
@@ -236,8 +195,8 @@
 
   async function loadReaderData(id: string) {
     const seq = ++loadSeq;
-    const cached = getCachedArticle(id);
-    const cachedMeta = getCachedMeta();
+    const cached = session.getCachedArticle(id);
+    const cachedMeta = session.getCachedMeta();
 
     error = null;
     actionError = null;
@@ -245,13 +204,15 @@
     confirmingDeleteArticle = false;
     editingThemes = false;
     editingMarkdown = false;
+    busyToolbar = false;
 
     if (cachedMeta) {
       themes = cachedMeta.themes;
     } else {
-      void fetchMetaCached()
+      void session
+        .fetchMeta()
         .then((meta) => {
-          if (seq === loadSeq) {
+          if (!destroyed && seq === loadSeq) {
             themes = meta.themes;
           }
         })
@@ -265,10 +226,18 @@
       loading = false;
       void restoreOrFocusAfterLoad(id);
 
-      // Silently revalidate in background without clobbering active local edits.
-      void getEditorialCached(id)
+      // Silently revalidate in background without clobbering active local edits or pending mutations.
+      void session
+        .getArticle(id)
         .then((fresh) => {
-          if (seq !== loadSeq || editingMarkdown || pendingSyncCount > 0) return;
+          if (
+            destroyed ||
+            seq !== loadSeq ||
+            editingMarkdown ||
+            session.hasPendingMutations(id)
+          ) {
+            return;
+          }
           article = fresh;
         })
         .catch(() => {
@@ -279,13 +248,15 @@
 
     loading = true;
     try {
-      const detail = await getEditorialCached(id);
-      if (seq !== loadSeq) return;
+      const detail = await session.getArticle(id);
+      if (destroyed || seq !== loadSeq) return;
       article = detail;
+      actionError = null;
       loading = false;
       await restoreOrFocusAfterLoad(id);
     } catch (err) {
-      if (seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq) return;
+      actionError = null;
       error = err instanceof Error ? err.message : "Failed to load editorial";
       loading = false;
     }
@@ -302,6 +273,36 @@
   });
 
   onMount(() => {
+    const unsubscribe = session.subscribe(() => {
+      if (destroyed) return;
+      const sync = session.getSyncState();
+      pendingSyncCount = sync.pendingSyncCount;
+      justSynced = sync.justSynced;
+
+      const latestMeta = session.getCachedMeta();
+      if (latestMeta) {
+        themes = latestMeta.themes;
+      }
+
+      if (!loading && article && article.id === articleId) {
+        const latestArticle = session.getCachedArticle(articleId);
+        if (latestArticle) {
+          article = latestArticle;
+        } else {
+          const latestSummary = session.getCachedArticleSummary(articleId);
+          if (latestSummary) {
+            article = {
+              ...article,
+              is_read: latestSummary.is_read,
+              is_bookmarked: latestSummary.is_bookmarked,
+              themes: latestSummary.themes,
+              annotation_count: latestSummary.annotation_count,
+            };
+          }
+        }
+      }
+    });
+
     const onScroll = () => {
       if (!article) return;
       const currentId = article.id;
@@ -318,7 +319,7 @@
       }, 150);
     };
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (pendingSyncCount > 0) {
+      if (session.getSyncState().pendingSyncCount > 0) {
         e.preventDefault();
         e.returnValue = "";
       }
@@ -326,15 +327,16 @@
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
+      unsubscribe();
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
   });
 
   onDestroy(() => {
+    destroyed = true;
     clearPulseTimer();
     clearSelectionTimer();
-    if (syncSavedTimer !== null) clearTimeout(syncSavedTimer);
     if (scrollSaveTimer !== null) clearTimeout(scrollSaveTimer);
   });
 
@@ -369,105 +371,34 @@
   function toggleRead() {
     if (!article) return;
     const targetId = article.id;
-    const prevRead = article.is_read;
-    const nextRead = !prevRead;
-    const rev = ++readRev;
     actionError = null;
-
-    article = { ...article, is_read: nextRead };
-    setCachedArticle(article);
-    patchCachedArticleSummary(targetId, { is_read: nextRead });
-    beginSync();
-
-    void updateEditorial(targetId, { is_read: nextRead })
-      .then((updated) => {
-        if (article && article.id === targetId && rev === readRev) {
-          article = { ...article, is_read: updated.is_read };
-          setCachedArticle(article);
-        }
-        patchCachedArticleSummary(targetId, { is_read: updated.is_read });
-      })
-      .catch((err) => {
-        if (article && article.id === targetId && rev === readRev) {
-          article = { ...article, is_read: prevRead };
-          setCachedArticle(article);
-        }
-        patchCachedArticleSummary(targetId, { is_read: prevRead });
-        actionError = err instanceof Error ? err.message : "Failed to update read status";
-      })
-      .finally(() => {
-        endSync();
-      });
+    void session.toggleRead(targetId).then((res) => {
+      if (!destroyed && articleId === targetId && !res.ok && !res.stale) {
+        actionError = res.error ?? "Failed to update read status";
+      }
+    });
   }
 
   function toggleBookmark() {
     if (!article) return;
     const targetId = article.id;
-    const prevBookmarked = article.is_bookmarked;
-    const nextBookmarked = !prevBookmarked;
-    const rev = ++bookmarkRev;
     actionError = null;
-
-    article = { ...article, is_bookmarked: nextBookmarked };
-    setCachedArticle(article);
-    patchCachedArticleSummary(targetId, { is_bookmarked: nextBookmarked });
-    beginSync();
-
-    void updateEditorial(targetId, { is_bookmarked: nextBookmarked })
-      .then((updated) => {
-        if (article && article.id === targetId && rev === bookmarkRev) {
-          article = { ...article, is_bookmarked: updated.is_bookmarked };
-          setCachedArticle(article);
-        }
-        patchCachedArticleSummary(targetId, { is_bookmarked: updated.is_bookmarked });
-      })
-      .catch((err) => {
-        if (article && article.id === targetId && rev === bookmarkRev) {
-          article = { ...article, is_bookmarked: prevBookmarked };
-          setCachedArticle(article);
-        }
-        patchCachedArticleSummary(targetId, { is_bookmarked: prevBookmarked });
-        actionError = err instanceof Error ? err.message : "Failed to update bookmark";
-      })
-      .finally(() => {
-        endSync();
-      });
+    void session.toggleBookmark(targetId, article).then((res) => {
+      if (!destroyed && articleId === targetId && !res.ok && !res.stale) {
+        actionError = res.error ?? "Failed to update bookmark";
+      }
+    });
   }
 
   function toggleArticleTheme(themeId: string) {
     if (!article) return;
     const targetId = article.id;
-    const prevThemes = article.themes;
-    const nextThemes = prevThemes.includes(themeId)
-      ? prevThemes.filter((t) => t !== themeId)
-      : [...prevThemes, themeId];
-    const rev = ++themesRev;
     actionError = null;
-
-    article = { ...article, themes: nextThemes };
-    setCachedArticle(article);
-    patchCachedArticleSummary(targetId, { themes: nextThemes });
-    beginSync();
-
-    void updateEditorial(targetId, { themes: nextThemes })
-      .then((updated) => {
-        if (article && article.id === targetId && rev === themesRev) {
-          article = { ...article, themes: updated.themes };
-          setCachedArticle(article);
-        }
-        patchCachedArticleSummary(targetId, { themes: updated.themes });
-      })
-      .catch((err) => {
-        if (article && article.id === targetId && rev === themesRev) {
-          article = { ...article, themes: prevThemes };
-          setCachedArticle(article);
-        }
-        patchCachedArticleSummary(targetId, { themes: prevThemes });
-        actionError = err instanceof Error ? err.message : "Failed to update themes";
-      })
-      .finally(() => {
-        endSync();
-      });
+    void session.toggleArticleTheme(targetId, themeId).then((res) => {
+      if (!destroyed && articleId === targetId && !res.ok && !res.stale) {
+        actionError = res.error ?? "Failed to update themes";
+      }
+    });
   }
 
   async function handleConfirmDeleteArticle() {
@@ -476,17 +407,19 @@
     busyToolbar = true;
     actionError = null;
     try {
-      await deleteEditorial(targetId);
-      removeCachedArticleEverywhere(targetId);
-      invalidateNotebookCaches();
-      if (onDeleted) {
-        onDeleted();
-      } else {
-        onBack();
+      await session.deleteEditorial(targetId);
+      if (!destroyed && articleId === targetId) {
+        if (onDeleted) {
+          onDeleted();
+        } else {
+          onBack();
+        }
       }
     } catch (err) {
-      actionError = err instanceof Error ? err.message : "Failed to delete editorial";
-      busyToolbar = false;
+      if (!destroyed && articleId === targetId) {
+        actionError = err instanceof Error ? err.message : "Failed to delete editorial";
+        busyToolbar = false;
+      }
     }
   }
 
@@ -679,13 +612,7 @@
     actionError = null;
   }
 
-  function updateMarkdownTextarea(
-    replaceStart: number,
-    replaceEnd: number,
-    replacement: string,
-    nextSelStart: number,
-    nextSelEnd: number
-  ) {
+  function updateMarkdownTextarea(edit: TextEditResult) {
     const el = editTextareaEl;
     if (!el) return;
     const prevScrollTop = el.scrollTop;
@@ -693,17 +620,16 @@
     const hasWindow = typeof window !== "undefined";
     const prevWinX = hasWindow ? window.scrollX : 0;
     const prevWinY = hasWindow ? window.scrollY : 0;
-    const nextValue = editBody.slice(0, replaceStart) + replacement + editBody.slice(replaceEnd);
 
     if (typeof el.setRangeText === "function") {
-      el.setRangeText(replacement, replaceStart, replaceEnd, "preserve");
+      el.setRangeText(edit.replacement, edit.replaceStart, edit.replaceEnd, "preserve");
     }
-    editBody = nextValue;
+    editBody = edit.value;
 
     const restorePosition = () => {
       if (!editTextareaEl) return;
       editTextareaEl.focus({ preventScroll: true });
-      editTextareaEl.setSelectionRange(nextSelStart, nextSelEnd);
+      editTextareaEl.setSelectionRange(edit.nextSelStart, edit.nextSelEnd);
       editTextareaEl.scrollTop = prevScrollTop;
       editTextareaEl.scrollLeft = prevScrollLeft;
       if (
@@ -732,143 +658,46 @@
     if (!editTextareaEl) return;
     const start = editTextareaEl.selectionStart ?? 0;
     const end = editTextareaEl.selectionEnd ?? start;
-    const selected = editBody.slice(start, end) || "text";
-    const replacement = `${marker}${selected}${marker}`;
-    const nextStart = start + marker.length;
-    const nextEnd = nextStart + selected.length;
-    updateMarkdownTextarea(start, end, replacement, nextStart, nextEnd);
+    updateMarkdownTextarea(applyWrapFormatEdit(editBody, start, end, marker));
   }
 
   function applyLinePrefix(prefix: string) {
     if (!editTextareaEl) return;
     const pos = editTextareaEl.selectionStart ?? 0;
-    const lineStart = pos === 0 ? 0 : editBody.lastIndexOf("\n", pos - 1) + 1;
-    const rawLineEnd = editBody.indexOf("\n", pos);
-    const lineEnd = rawLineEnd === -1 ? editBody.length : rawLineEnd;
-    const line = editBody.slice(lineStart, lineEnd);
-    const stripped = line.replace(/^(?:###\s+|##\s+|#\s+|>\s+|[-*+]\s+)/, "");
-    const nextLine = line.startsWith(prefix) ? stripped : `${prefix}${stripped}`;
-    const cursorPos = Math.min(
-      lineStart + nextLine.length,
-      Math.max(lineStart, pos + (nextLine.length - line.length))
-    );
-    updateMarkdownTextarea(lineStart, lineEnd, nextLine, cursorPos, cursorPos);
+    updateMarkdownTextarea(applyLinePrefixEdit(editBody, pos, prefix));
   }
 
   let previewBlocks = $derived(
-    editBody
-      .split(/\n\s*\n/)
-      .map((b) => b.trim())
-      .filter(Boolean)
-      .map((b) => segmentFormattedParagraph(b, []))
+    splitIntoEditorialParagraphs(editBody).map((b) => segmentFormattedParagraph(b, []))
   );
 
   function handleSaveMarkdown(e: SubmitEvent) {
     e.preventDefault();
-    if (!article || savingMarkdown) return;
-    const nextTitle = editTitle.trim();
+    if (!article) return;
+    const nextTitle = normalizeEditorialParagraph(editTitle);
     const nextBody = editBody.trim();
     if (!nextTitle || !nextBody) {
       actionError = "Title and body cannot be empty.";
       return;
     }
-
-    const nextParagraphs = nextBody
-      .split(/\n\s*\n/)
-      .map((block) => block.trim())
-      .filter(Boolean);
-    if (nextParagraphs.length === 0) {
+    if (splitIntoEditorialParagraphs(nextBody).length === 0) {
       actionError = "Body cannot be empty.";
       return;
     }
 
-    const prevArticle = article;
     const targetId = article.id;
-    const plainParagraphs = nextParagraphs.map((p) => parseMarkdownBlock(p).plainText);
-    const wordCount = plainParagraphs.reduce(
-      (sum, p) => sum + p.split(/\s+/).filter(Boolean).length,
-      0
-    );
-    const readingTimeMin = Math.max(1, Math.round(wordCount / 220));
-    const joinedPreview = plainParagraphs.slice(0, 2).join(" ").trim();
-    const nextSummary =
-      joinedPreview.length > 260 ? `${joinedPreview.slice(0, 257).trimEnd()}...` : joinedPreview;
-    const reanchoredAnns = reanchorAnnotationsLocally(prevArticle.annotations, nextParagraphs);
-
-    article = {
-      ...prevArticle,
-      title: nextTitle,
-      paragraphs: nextParagraphs,
-      word_count: wordCount,
-      reading_time_min: readingTimeMin,
-      summary: nextSummary,
-      annotations: reanchoredAnns,
-      annotation_count: reanchoredAnns.length,
-    };
-    setCachedArticle(article);
-    patchCachedArticleSummary(targetId, {
-      title: nextTitle,
-      word_count: wordCount,
-      reading_time_min: readingTimeMin,
-      summary: nextSummary,
-      annotation_count: reanchoredAnns.length,
-    });
-    invalidateNotebookCaches();
     editingMarkdown = false;
     actionError = null;
-    beginSync();
 
-    void updateEditorial(targetId, {
-      title: nextTitle,
-      body_markdown: nextBody,
-    })
-      .then((updated) => {
-        if (article && article.id === targetId) {
-          const prevIds = new Set(prevArticle.annotations.map((a) => a.id));
-          const extraAnns = article.annotations.filter(
-            (a) => !prevIds.has(a.id) && !updated.annotations.some((u) => u.id === a.id)
-          );
-          const mergedAnns = [...updated.annotations, ...extraAnns];
-          article = {
-            ...updated,
-            annotations: mergedAnns,
-            annotation_count: mergedAnns.length,
-          };
-          setCachedArticle(article);
-          patchCachedArticleSummary(targetId, {
-            title: updated.title,
-            word_count: updated.word_count,
-            reading_time_min: updated.reading_time_min,
-            summary: updated.summary,
-            annotation_count: mergedAnns.length,
-          });
-        } else {
-          setCachedArticle(updated);
-          patchCachedArticleSummary(targetId, {
-            title: updated.title,
-            word_count: updated.word_count,
-            reading_time_min: updated.reading_time_min,
-            summary: updated.summary,
-            annotation_count: updated.annotation_count,
-          });
-        }
+    void session
+      .saveEditorialMarkdown(targetId, {
+        title: nextTitle,
+        body_markdown: nextBody,
       })
-      .catch((err) => {
-        if (article && article.id === targetId) {
-          article = prevArticle;
+      .then((res) => {
+        if (!destroyed && articleId === targetId && !res.ok) {
+          actionError = res.error ?? "Failed to save edited article";
         }
-        setCachedArticle(prevArticle);
-        patchCachedArticleSummary(targetId, {
-          title: prevArticle.title,
-          word_count: prevArticle.word_count,
-          reading_time_min: prevArticle.reading_time_min,
-          summary: prevArticle.summary,
-          annotation_count: prevArticle.annotations.length,
-        });
-        actionError = err instanceof Error ? err.message : "Failed to save edited article";
-      })
-      .finally(() => {
-        endSync();
       });
   }
 
@@ -898,9 +727,7 @@
   }) {
     if (!article || !draft) return;
     const targetArticleId = article.id;
-    const tempId = `temp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const nowIso = new Date().toISOString();
-    const createInput = {
+    const handle = session.createAnnotation({
       article_id: targetArticleId,
       paragraph_index: draft.paragraphIndex,
       start_offset: draft.startOffset,
@@ -909,277 +736,59 @@
       note_type: payload.note_type,
       theme_id: payload.theme_id,
       note_body: payload.note_body,
-    };
-    const optimisticAnn: EditorialAnnotation = {
-      id: tempId,
-      article_id: targetArticleId,
-      paragraph_index: createInput.paragraph_index,
-      start_offset: createInput.start_offset,
-      end_offset: createInput.end_offset,
-      quote_text: createInput.quote_text,
-      note_type: createInput.note_type,
-      theme_id: createInput.theme_id ?? null,
-      note_body: createInput.note_body,
-      created_at: nowIso,
-      updated_at: nowIso,
-    };
+    });
 
-    const nextAnnotations = [...article.annotations, optimisticAnn];
-    article = {
-      ...article,
-      annotations: nextAnnotations,
-      annotation_count: nextAnnotations.length,
-    };
-    setCachedArticle(article);
-    patchCachedArticleSummary(targetArticleId, { annotation_count: nextAnnotations.length });
-    invalidateNotebookCaches();
-
-    activeAnnotationId = tempId;
+    activeAnnotationId = handle.tempId;
     popoverError = null;
     actionError = null;
     draft = null;
     window.getSelection()?.removeAllRanges?.();
 
-    beginSync();
-    const req = createAnnotation(createInput);
-    pendingCreates.set(tempId, req);
-
-    void req
-      .then((created) => {
-        pendingCreates.delete(tempId);
-        if (cancelledTempIds.has(tempId)) {
-          cancelledTempIds.delete(tempId);
-          pendingTempEdits.delete(tempId);
-          beginSync();
-          void deleteAnnotation(created.id)
-            .catch(() => {})
-            .finally(() => {
-              endSync();
-            });
-          return;
+    void handle.promise.then((res) => {
+      if (destroyed) return;
+      if (res.ok && res.data && !res.cancelled) {
+        if (articleId === targetArticleId && activeAnnotationId === handle.tempId) {
+          activeAnnotationId = res.data.id;
         }
-
-        tempToRealId.set(tempId, created.id);
-        const queuedEdit = pendingTempEdits.get(tempId);
-        if (queuedEdit) {
-          pendingTempEdits.delete(tempId);
-        }
-
-        const reconciled: EditorialAnnotation = queuedEdit
-          ? {
-              ...created,
-              note_type: queuedEdit.note_type ?? created.note_type,
-              theme_id:
-                queuedEdit.theme_id !== undefined ? queuedEdit.theme_id : created.theme_id,
-              note_body: queuedEdit.note_body ?? created.note_body,
-            }
-          : created;
-
-        if (article && article.id === targetArticleId) {
-          const updatedAnns = article.annotations.map((item) =>
-            item.id === tempId ? reconciled : item
-          );
-          article = {
-            ...article,
-            annotations: updatedAnns,
-            annotation_count: updatedAnns.length,
-          };
-          setCachedArticle(article);
-        } else {
-          const cached = getCachedArticle(targetArticleId);
-          if (cached) {
-            const updatedAnns = cached.annotations.map((item) =>
-              item.id === tempId ? reconciled : item
-            );
-            setCachedArticle({
-              ...cached,
-              annotations: updatedAnns,
-              annotation_count: updatedAnns.length,
-            });
-          }
-        }
-        if (activeAnnotationId === tempId) {
-          activeAnnotationId = created.id;
-        }
-        invalidateNotebookCaches();
-
-        if (queuedEdit) {
-          beginSync();
-          void updateAnnotation(created.id, queuedEdit)
-            .then((finalAnn) => {
-              if (article && article.id === targetArticleId) {
-                article = {
-                  ...article,
-                  annotations: article.annotations.map((item) =>
-                    item.id === created.id ? finalAnn : item
-                  ),
-                };
-                setCachedArticle(article);
-              }
-              invalidateNotebookCaches();
-            })
-            .catch((err) => {
-              actionError = err instanceof Error ? err.message : "Failed to update highlight";
-            })
-            .finally(() => {
-              endSync();
-            });
-        }
-      })
-      .catch((err) => {
-        pendingCreates.delete(tempId);
-        cancelledTempIds.delete(tempId);
-        pendingTempEdits.delete(tempId);
-        if (article && article.id === targetArticleId) {
-          const filtered = article.annotations.filter((item) => item.id !== tempId);
-          article = {
-            ...article,
-            annotations: filtered,
-            annotation_count: filtered.length,
-          };
-          setCachedArticle(article);
-          patchCachedArticleSummary(targetArticleId, { annotation_count: filtered.length });
-        } else {
-          const cached = getCachedArticle(targetArticleId);
-          if (cached) {
-            const filtered = cached.annotations.filter((item) => item.id !== tempId);
-            setCachedArticle({
-              ...cached,
-              annotations: filtered,
-              annotation_count: filtered.length,
-            });
-            patchCachedArticleSummary(targetArticleId, { annotation_count: filtered.length });
-          }
-        }
-        if (activeAnnotationId === tempId) {
+      } else if (!res.ok) {
+        if (articleId === targetArticleId && activeAnnotationId === handle.tempId) {
           activeAnnotationId = null;
         }
-        actionError =
-          err instanceof Error
-            ? `Could not save highlight: ${err.message}`
-            : "Could not save highlight";
-      })
-      .finally(() => {
-        endSync();
-      });
+        if (articleId === targetArticleId) {
+          actionError = res.error ?? "Could not save highlight";
+        }
+      }
+    });
   }
 
   function handleUpdateAnnotation(id: string, input: UpdateAnnotationInput) {
     if (!article) return;
     const targetArticleId = article.id;
-    const snapshot = article.annotations.find((item) => item.id === id);
-    if (!snapshot) return;
-
-    const optimistic: EditorialAnnotation = {
-      ...snapshot,
-      note_type: input.note_type ?? snapshot.note_type,
-      theme_id: input.theme_id !== undefined ? input.theme_id : snapshot.theme_id,
-      note_body: input.note_body ?? snapshot.note_body,
-      updated_at: new Date().toISOString(),
-    };
-    article = {
-      ...article,
-      annotations: article.annotations.map((item) => (item.id === id ? optimistic : item)),
-    };
-    setCachedArticle(article);
-    invalidateNotebookCaches();
     actionError = null;
-
-    if (pendingCreates.has(id)) {
-      pendingTempEdits.set(id, { ...(pendingTempEdits.get(id) ?? {}), ...input });
-      return;
-    }
-
-    const realId = tempToRealId.get(id) ?? id;
-    beginSync();
-    void updateAnnotation(realId, input)
-      .then((updated) => {
-        if (article && article.id === targetArticleId) {
-          article = {
-            ...article,
-            annotations: article.annotations.map((item) =>
-              item.id === id || item.id === realId ? updated : item
-            ),
-          };
-          setCachedArticle(article);
-        }
-        invalidateNotebookCaches();
-      })
-      .catch((err) => {
-        if (article && article.id === targetArticleId) {
-          article = {
-            ...article,
-            annotations: article.annotations.map((item) =>
-              item.id === id || item.id === realId ? snapshot : item
-            ),
-          };
-          setCachedArticle(article);
-        }
-        actionError =
-          err instanceof Error
-            ? `Could not update highlight: ${err.message}`
-            : "Could not update highlight";
-      })
-      .finally(() => {
-        endSync();
-      });
+    void session.updateAnnotation(targetArticleId, id, input).then((res) => {
+      if (!destroyed && articleId === targetArticleId && !res.ok) {
+        actionError = res.error ?? "Could not update highlight";
+      }
+    });
   }
 
   function handleDeleteAnnotation(id: string) {
     if (!article) return;
     const targetArticleId = article.id;
-    const snapshot = article.annotations.find((item) => item.id === id);
-    if (!snapshot) return;
     const wasActive = activeAnnotationId === id;
-
-    const nextAnnotations = article.annotations.filter((item) => item.id !== id);
-    article = {
-      ...article,
-      annotations: nextAnnotations,
-      annotation_count: nextAnnotations.length,
-    };
-    setCachedArticle(article);
-    patchCachedArticleSummary(targetArticleId, { annotation_count: nextAnnotations.length });
-    invalidateNotebookCaches();
     if (wasActive) {
       activeAnnotationId = null;
     }
     actionError = null;
 
-    if (pendingCreates.has(id)) {
-      cancelledTempIds.add(id);
-      pendingTempEdits.delete(id);
-      return;
-    }
-
-    const realId = tempToRealId.get(id) ?? id;
-    beginSync();
-    void deleteAnnotation(realId)
-      .then(() => {
-        invalidateNotebookCaches();
-      })
-      .catch((err) => {
-        if (article && article.id === targetArticleId) {
-          const restored = [...article.annotations, snapshot];
-          article = {
-            ...article,
-            annotations: restored,
-            annotation_count: restored.length,
-          };
-          setCachedArticle(article);
-          patchCachedArticleSummary(targetArticleId, { annotation_count: restored.length });
-          if (wasActive) {
-            activeAnnotationId = snapshot.id;
-          }
+    void session.deleteAnnotation(targetArticleId, id).then((res) => {
+      if (!destroyed && articleId === targetArticleId && !res.ok) {
+        if (wasActive) {
+          activeAnnotationId = id;
         }
-        actionError =
-          err instanceof Error
-            ? `Could not delete highlight: ${err.message}`
-            : "Could not delete highlight";
-      })
-      .finally(() => {
-        endSync();
-      });
+        actionError = res.error ?? "Could not delete highlight";
+      }
+    });
   }
 
   function tierCssClass(tier: PriorityTier): string {
@@ -1593,13 +1202,12 @@
                 <button
                   type="button"
                   class="tool-btn"
-                  disabled={savingMarkdown}
                   onclick={() => (editingMarkdown = false)}
                 >
                   Cancel
                 </button>
-                <button type="submit" class="tool-btn save-md-btn" disabled={savingMarkdown}>
-                  {savingMarkdown ? "Saving..." : "Save Changes"}
+                <button type="submit" class="tool-btn save-md-btn">
+                  Save Changes
                 </button>
               </div>
             </div>
@@ -1698,7 +1306,6 @@
       initialNoteType={draft?.initialNoteType ?? "vocabulary"}
       initialThemeId={article.themes[0] ?? null}
       {themes}
-      saving={savingAnnotation}
       error={popoverError}
       onSwitchScope={handleSwitchScope}
       onSave={handleSavePopover}

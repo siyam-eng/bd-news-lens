@@ -17,3 +17,23 @@
 - **Typography & Refresh Persistence**: Keep `Serif` (`Literata` + `Noto Serif Bengali`) as the default reader font, persist reader font/size, filters, active workspace tab, selected editorial hash, and scroll position across page refreshes.
 - **Optimistic Mutations & Cache Hygiene**: Keep editorial feed, reader, sidebar, and notebook mutations optimistic (`0 ms` UI updates with background sync and rollback on failure). Preserve hover prefetching and call `clearEditorialCaches()` in Vitest `afterEach` hooks.
 - **Textarea Toolbar Stability**: When adding Markdown formatting controls on `<textarea>`, prevent focus theft (`onmousedown` `preventDefault()`), edit via `setRangeText(..., "preserve")`, focus with `{ preventScroll: true }`, and preserve both textarea `scrollTop` and `window.scrollY`.
+
+## Agent skills
+
+### Issue tracker
+
+Issues are tracked in GitHub Issues (`siyam-eng/bd-news-lens`) via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five-role triage label vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+
+## Heroku Deployment & Production Invariants
+- **Requirements Sync**: Keep root `requirements.txt` in sync with `backend/uv.lock` (`uv --directory backend export --frozen --no-dev --no-hashes --no-emit-project --output-file ../requirements.txt`) plus a non-editable `./backend` line (never `-e ./backend`, which breaks across Heroku slug relocation).
+- **Single-Worker Memory & Lock Invariant**: Keep `--workers 1` in `Procfile` and `WEB_CONCURRENCY=1` in Heroku Config Vars / `app.json` so Uvicorn never inherits Heroku's default `WEB_CONCURRENCY=2` (prevents `Error R14` OOM on 512 MB Basic dynos and preserves in-process refresh locks).
+- **Multi-Buildpack Order & `.slugignore`**: Heroku requires ordered buildpacks `1. heroku/nodejs` (builds `web/dist` via root `heroku-postbuild` with `--include=dev`, then cleans `web/node_modules`) followed by `2. heroku/python`. Never add `web/src/` or `backend/src/` to `.slugignore`, because `.slugignore` runs before buildpacks.
+- **Production Config Vars Verification**: After deploying or updating Heroku Config Vars, verify `heroku releases` (`bdnews db migrate --if-configured`), `/healthz` (`"database_backend": "postgres"`, `"database_ok": true`), and `/api/status` (`"llm_enabled": true`).

@@ -32,7 +32,6 @@
   let editThemeId: string = $state("");
   let editNoteBody: string = $state("");
   let confirmingDeleteId: string | null = $state(null);
-  let busyId: string | null = $state(null);
   let actionError: string | null = $state(null);
 
   let themeMap = $derived(new Map(themes.map((t) => [t.id, t])));
@@ -199,16 +198,14 @@
                   type="button"
                   class="btn-sm"
                   onclick={cancelEdit}
-                  disabled={busyId === ann.id}
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   class="btn-sm primary"
-                  disabled={busyId === ann.id}
                 >
-                  {busyId === ann.id ? "Saving..." : "Save"}
+                  Save
                 </button>
               </div>
             </form>
@@ -241,15 +238,13 @@
                 <button
                   type="button"
                   class="btn-sm danger"
-                  disabled={busyId === ann.id}
                   onclick={() => confirmDelete(ann.id)}
                 >
-                  {busyId === ann.id ? "Deleting..." : "Confirm"}
+                  Confirm
                 </button>
                 <button
                   type="button"
                   class="btn-sm"
-                  disabled={busyId === ann.id}
                   onclick={() => (confirmingDeleteId = null)}
                 >
                   Cancel

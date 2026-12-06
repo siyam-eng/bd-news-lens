@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import respx
-from google.genai import types
+from fake_transport import FakeModelTransport
 
 from bdnews.models import ClusterAnalysisItem, DigestV1
 from bdnews.pipeline.analyze import BatchAnalysisResponse
@@ -17,21 +16,8 @@ from bdnews.pipeline.runner import run_pipeline
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-class _MockGenAIModels:
-    def embed_content(
-        self, *, model: str, contents: list[types.Content], config: object
-    ) -> object:
-        # Place Bangladesh Bank / নীতি সুদহার articles together; others orthogonal
-        vectors = []
-        for entry in contents:
-            text = (entry.parts[0].text or "") if entry.parts else ""
-            if "বাংলাদেশ ব্যাংক" in text or "Bangladesh Bank" in text:
-                vectors.append(SimpleNamespace(values=[1.0, 0.0, 0.0, 0.0]))
-            else:
-                vectors.append(SimpleNamespace(values=[0.0, 1.0, 0.0, 0.0]))
-        return SimpleNamespace(embeddings=vectors)
-
-    def generate_content(self, *, model: str, contents: str, config: object) -> object:
+def _mock_digest_transport() -> FakeModelTransport:
+    def _generate(_model: str, contents: str, _config: object) -> BatchAnalysisResponse:
         cids = [
             line.split()[2]
             for line in contents.splitlines()
@@ -52,7 +38,16 @@ class _MockGenAIModels:
             )
             for cid in cids
         ]
-        return SimpleNamespace(parsed=BatchAnalysisResponse(items=items))
+        return BatchAnalysisResponse(items=items)
+
+    return FakeModelTransport(
+        generate_handler=_generate,
+        embed_vectors_by_substring={
+            "বাংলাদেশ ব্যাংক": [1.0, 0.0, 0.0, 0.0],
+            "Bangladesh Bank": [1.0, 0.0, 0.0, 0.0],
+        },
+        default_embed_vector=[0.0, 1.0, 0.0, 0.0],
+    )
 
 
 @respx.mock
@@ -120,7 +115,7 @@ sources:
         config_path=cfg_path,
         db_path=tmp_path / "data" / "news.db",
         export_dir=export_dir,
-        genai_client=SimpleNamespace(models=_MockGenAIModels()),
+        model_transport=_mock_digest_transport(),
         polite_delay_s=0.0,
         retry_delays=(0.0,),
         stage_callback=lambda stage, _detail: stages.append(stage),

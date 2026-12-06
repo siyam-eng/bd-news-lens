@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
+
+import pytest
+from fake_transport import FakeModelError, FakeModelTransport
 
 from bdnews.editorials.grader import (
     BatchEditorialGradeResponse,
@@ -13,37 +17,7 @@ from bdnews.editorials.grader import (
     grade_editorials_with_llm,
 )
 from bdnews.editorials.storage import EditorialStore
-
-
-class _FakeModelsAPI:
-    def __init__(self, responses: list[object]) -> None:
-        self._responses = list(responses)
-        self.calls: list[tuple[str, str]] = []
-
-    def generate_content(self, *, model: str, contents: str, config: object) -> object:
-        self.calls.append((model, contents))
-        if not self._responses:
-            raise RuntimeError("No more fake responses")
-        item = self._responses.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-
-class _FakeGenAIClient:
-    def __init__(self, responses: list[object]) -> None:
-        self.models = _FakeModelsAPI(responses)
-
-
-class _FakeParsedResp:
-    def __init__(self, parsed: BatchEditorialGradeResponse) -> None:
-        self.parsed = parsed
-
-
-class _FakeTextResp:
-    def __init__(self, text: str) -> None:
-        self.parsed = None
-        self.text = text
+from bdnews.pipeline import genai_client as genai_client_mod
 
 
 def test_extract_author_profile_classifies_bios_and_desks() -> None:
@@ -218,9 +192,9 @@ def test_llm_grading_cascade_cooldown_plain_fallback_and_cache(tmp_path: Path) -
         )
 
         # First model hits 429; second hits unsupported structured output -> plain JSON succeeds!
-        rate_limit_err = RuntimeError("429 RESOURCE_EXHAUSTED retryDelay: '90s'")
-        unsupported_json_err = RuntimeError(
-            "400 INVALID_ARGUMENT: response_schema is not supported"
+        rate_limit_err = FakeModelError("429 RESOURCE_EXHAUSTED retryDelay: '90s'", code=429)
+        unsupported_json_err = FakeModelError(
+            "400 INVALID_ARGUMENT: response_schema is not supported", code=400
         )
         plain_json = (
             '{"items": ['
@@ -237,29 +211,30 @@ def test_llm_grading_cascade_cooldown_plain_fallback_and_cache(tmp_path: Path) -
             '"verdict": "Narrow local foreign election with minimal BCS exam overlap."}'
             "]}"
         )
-        client = _FakeGenAIClient(
-            [rate_limit_err, unsupported_json_err, _FakeTextResp(plain_json)]
+        transport = FakeModelTransport(
+            generate_responses=[rate_limit_err, unsupported_json_err, plain_json]
         )
 
         res1 = grade_editorials_with_llm(
             store,
             api_key="test-key",
             models=["gemini-4-neon", "gemma-4-31b-it"],
-            client=client,
+            transport=transport,
             retry_delays=(),
             inter_batch_delay_s=0.0,
             now_utc=now,
         )
         assert res1.graded_count == 2
         assert res1.model_used == "gemma-4-31b-it"
-        assert "gemini-4-neon" in store.get_active_model_cooldowns(now_utc=now)
+        assert store.is_model_in_cooldown("gemini-4-neon", now_utc=now) is True
+        assert "gemini-4-neon" in store.get_active_cooldowns(now_utc=now)
 
         # Re-running without force_regrade should hit 0 API calls (permanent cache)
         res2 = grade_editorials_with_llm(
             store,
             api_key="test-key",
             models=["gemini-4-neon", "gemma-4-31b-it"],
-            client=client,
+            transport=transport,
             retry_delays=(),
             inter_batch_delay_s=0.0,
             now_utc=now,
@@ -323,16 +298,183 @@ def test_llm_grading_cascade_cooldown_plain_fallback_and_cache(tmp_path: Path) -
                 ),
             ]
         )
-        client2 = _FakeGenAIClient([_FakeParsedResp(structured_item)])
+        transport2 = FakeModelTransport(generate_responses=[structured_item])
         res3 = grade_editorials_with_llm(
             store,
             api_key="test-key",
             models=["gemma-4-31b-it"],
             force_regrade=True,
-            client=client2,
+            transport=transport2,
             retry_delays=(),
             inter_batch_delay_s=0.0,
             now_utc=now,
         )
         assert res3.graded_count == 2
         assert store.get_article(aid1).grade.verdict == "Updated structured grade."  # type: ignore[union-attr]
+
+
+def test_grade_editorials_empty_batch_sets_cooldown_and_preserves_remaining_batches(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "editorials.db"
+    now = datetime(2026, 12, 4, 11, 0, tzinfo=UTC)
+
+    with EditorialStore(db_path) as store:
+        for i in range(4):
+            store.insert_scraped_article(
+                article_id=f"art_{i}",
+                source_id="daily_star_views",
+                source_name="The Daily Star",
+                scope="bangladesh",
+                language="en",
+                url=f"https://example.org/empty-batch-{i}",
+                title=f"Bangladesh Reform Editorial {i}",
+                author="Editorial Board",
+                published_at=now - timedelta(minutes=i),
+                fetched_at=now,
+                word_count=500,
+                reading_time_min=3,
+                summary="Reform summary.",
+                paragraphs=["Bangladesh economic reform requires strong institutions."],
+                themes=["economy_ldc"],
+            )
+
+        def _handler(model: str, contents: str, _cfg: Any) -> BatchEditorialGradeResponse:
+            if model == "gemini-4-neon":
+                return BatchEditorialGradeResponse(
+                    items=[
+                        LLMGradeItem(
+                            article_id="wrong_id",
+                            bd_relevance=80,
+                            global_influence=50,
+                            analytical_depth_score=20,
+                            author_authority_score=10,
+                            essay_craft_score=15,
+                            author_type="editorial_board",
+                            analytical_mode="institutional_editorial",
+                            bcs_papers=["essay"],
+                            verdict="Mismatched id.",
+                        )
+                    ]
+                )
+            ids = [
+                line.removeprefix("=== ARTICLE ").removesuffix(" ===").strip()
+                for line in contents.splitlines()
+                if line.startswith("=== ARTICLE ")
+            ]
+            return BatchEditorialGradeResponse(
+                items=[
+                    LLMGradeItem(
+                        article_id=aid,
+                        bd_relevance=85,
+                        global_influence=55,
+                        analytical_depth_score=22,
+                        author_authority_score=12,
+                        essay_craft_score=16,
+                        author_type="editorial_board",
+                        analytical_mode="institutional_editorial",
+                        bcs_papers=["essay", "bd_affairs"],
+                        verdict=f"Graded {aid}.",
+                    )
+                    for aid in ids
+                ]
+            )
+
+        transport = FakeModelTransport(generate_handler=_handler)
+        summary = grade_editorials_with_llm(
+            store,
+            api_key="test-key",
+            models=["gemini-4-neon", "gemini-4-hydrogen"],
+            batch_size=2,
+            transport=transport,
+            retry_delays=(),
+            inter_batch_delay_s=0.0,
+            now_utc=now,
+        )
+
+        # First model fails batch 0 with empty_batch, breaks before batch 1,
+        # and second model grades all 4 articles across both batches.
+        assert summary.graded_count == 4
+        assert summary.model_used == "gemini-4-hydrogen"
+        assert summary.api_calls_made == 3  # 1 empty on neon + 2 batches on hydrogen
+        assert [m for m, _, _ in transport.generate_calls] == [
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-4-hydrogen",
+        ]
+        cooldowns = store.get_active_cooldowns(now_utc=now)
+        assert "gemini-4-neon" in cooldowns
+        assert cooldowns["gemini-4-neon"][1] == "empty_batch"
+
+
+def test_grade_editorials_routes_through_create_genai_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "editorials.db"
+    now = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
+    captured: dict[str, Any] = {}
+    real_factory = genai_client_mod.create_genai_client
+
+    def _wrapped_create_genai_client(
+        config: Any = None, *, api_key: str | None = None, timeout_seconds: int = 60
+    ) -> Any:
+        real_client = real_factory(config, api_key=api_key, timeout_seconds=timeout_seconds)
+        captured["timeout"] = real_client._api_client._http_options.timeout
+        captured["attempts"] = real_client._api_client._http_options.retry_options.attempts
+        captured["api_key"] = api_key
+        captured["models"] = FakeModelTransport(
+            generate_responses=[
+                BatchEditorialGradeResponse(
+                    items=[
+                        LLMGradeItem(
+                            article_id="art_client",
+                            bd_relevance=88,
+                            global_influence=60,
+                            analytical_depth_score=24,
+                            author_authority_score=13,
+                            essay_craft_score=16,
+                            author_type="editorial_board",
+                            analytical_mode="institutional_editorial",
+                            bcs_papers=["essay", "bd_affairs"],
+                            verdict="Routed via create_genai_client.",
+                        )
+                    ]
+                )
+            ]
+        )
+        return type("_ClientStub", (), {"models": captured["models"]})()
+
+    monkeypatch.setattr(genai_client_mod, "create_genai_client", _wrapped_create_genai_client)
+
+    with EditorialStore(db_path) as store:
+        store.insert_scraped_article(
+            article_id="art_client",
+            source_id="daily_star_views",
+            source_name="The Daily Star",
+            scope="bangladesh",
+            language="en",
+            url="https://example.org/client-check",
+            title="Bangladesh Infrastructure Policy",
+            author="Editorial Board",
+            published_at=now,
+            fetched_at=now,
+            word_count=450,
+            reading_time_min=2,
+            summary="Summary.",
+            paragraphs=["Bangladesh infrastructure investment requires governance."],
+            themes=["economy_ldc"],
+        )
+
+        summary = grade_editorials_with_llm(
+            store,
+            api_key="secret-demo-key",
+            models=["gemini-4-neon"],
+            timeout_seconds=33,
+            retry_delays=(),
+            inter_batch_delay_s=0.0,
+            now_utc=now,
+        )
+        assert summary.graded_count == 1
+        assert captured["api_key"] == "secret-demo-key"
+        assert captured["timeout"] == 33000
+        assert captured["attempts"] == 1

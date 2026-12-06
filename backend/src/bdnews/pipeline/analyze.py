@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import re
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from google.genai import types
 from pydantic import BaseModel
 
 from bdnews.config import AppConfig, SourceConfig
@@ -20,7 +17,12 @@ from bdnews.models import (
     RankedCluster,
     TopicLiteral,
 )
-from bdnews.pipeline.genai_client import classify_error_cooldown, create_genai_client
+from bdnews.pipeline.genai_client import (
+    CooldownStore,
+    ModelTransport,
+    coerce_model_transport,
+    run_structured_batch_cascade,
+)
 from bdnews.pipeline.rank import heuristic_topic
 from bdnews.storage import NewsStore
 
@@ -48,9 +50,6 @@ _PLAIN_JSON_GUIDE = (
     '"significance": 1, "is_low_value": false, '
     '"framing_en": ["..."], "framing_bn": ["..."]}]}'
 )
-
-_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE | re.DOTALL)
-
 
 class BatchAnalysisResponse(BaseModel):
     """Structured batch wrapper returned by Gemini/Gemma generate_content."""
@@ -133,168 +132,6 @@ def _build_batch_prompt(
     )
 
 
-def _is_fast_fail_error(exc: Exception) -> bool:
-    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    if code in {404, 429, 503, 504}:
-        return True
-    msg = str(exc).lower()
-    return any(
-        marker in msg
-        for marker in (
-            "429",
-            "resource_exhausted",
-            "rate limit",
-            "quota",
-            "503",
-            "unavailable",
-            "504",
-            "deadline_exceeded",
-            "404",
-            "not_found",
-            "is no longer available",
-        )
-    )
-
-
-def _is_unsupported_structured_error(exc: Exception) -> bool:
-    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    msg = str(exc).lower()
-    is_400 = code == 400 or "400" in msg or "invalid_argument" in msg
-    return is_400 and any(
-        kw in msg
-        for kw in (
-            "system",
-            "developer instruction",
-            "response_mime_type",
-            "response_schema",
-            "json mode",
-            "structured",
-        )
-    )
-
-
-def _extract_json_text(raw: str) -> str:
-    cleaned = _FENCE_RE.sub("", raw.strip()).strip()
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end > start:
-        return cleaned[start : end + 1]
-    return cleaned
-
-
-def _parse_response(response: Any, model: str) -> list[ClusterAnalysisItem]:
-    parsed = getattr(response, "parsed", None)
-    if isinstance(parsed, BatchAnalysisResponse):
-        return parsed.items
-    if isinstance(parsed, dict):
-        return BatchAnalysisResponse.model_validate(parsed).items
-    text = getattr(response, "text", None)
-    if not text:
-        raise ValueError(f"Empty response from model {model}")
-    return BatchAnalysisResponse.model_validate_json(_extract_json_text(text)).items
-
-
-def _call_batch_with_retries(
-    client: Any,
-    model: str,
-    batch: Sequence[RankedCluster],
-    sources_by_id: dict[str, SourceConfig],
-    retry_delays: tuple[float, ...],
-) -> list[ClusterAnalysisItem]:
-    prompt = _build_batch_prompt(batch, sources_by_id)
-    structured_cfg = types.GenerateContentConfig(
-        system_instruction=_SYSTEM_INSTRUCTION,
-        temperature=0.2,
-        response_mime_type="application/json",
-        response_schema=BatchAnalysisResponse,
-    )
-
-    last_exc: Exception | None = None
-    for attempt in range(len(retry_delays) + 1):
-        try:
-            response = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=structured_cfg,
-            )
-            return _parse_response(response, model)
-        except Exception as exc:
-            last_exc = exc
-            if _is_unsupported_structured_error(exc):
-                plain_prompt = f"{_SYSTEM_INSTRUCTION}\n\n{_PLAIN_JSON_GUIDE}\n\n{prompt}"
-                plain_cfg = types.GenerateContentConfig(temperature=0.2)
-                plain_resp = client.models.generate_content(
-                    model=model,
-                    contents=plain_prompt,
-                    config=plain_cfg,
-                )
-                return _parse_response(plain_resp, model)
-
-            if _is_fast_fail_error(exc) or attempt >= len(retry_delays):
-                raise
-            delay = retry_delays[attempt]
-            if delay > 0:
-                time.sleep(delay)
-
-    assert last_exc is not None
-    raise last_exc
-
-
-def _run_single_model_on_remaining(
-    remaining: list[RankedCluster],
-    model: str,
-    store: NewsStore,
-    config: AppConfig,
-    client: Any,
-    retry_delays: tuple[float, ...],
-    inter_batch_delay_s: float,
-    now_utc: datetime,
-) -> tuple[dict[str, ClusterAnalysisItem], list[RankedCluster], int]:
-    """Run one model across as many uncached batches as succeed before error/exhaustion."""
-    results: dict[str, ClusterAnalysisItem] = {}
-    still_remaining = list(remaining)
-    api_calls = 0
-    batch_size = config.llm.batch_size
-    sources_by_id = config.sources_by_id
-
-    for idx in range(0, len(remaining), batch_size):
-        if idx > 0 and inter_batch_delay_s > 0:
-            time.sleep(inter_batch_delay_s)
-
-        batch = remaining[idx : idx + batch_size]
-        try:
-            items = _call_batch_with_retries(client, model, batch, sources_by_id, retry_delays)
-            api_calls += 1
-        except Exception as exc:
-            delta, reason = classify_error_cooldown(exc)
-            store.set_model_cooldown(model, now_utc + delta, reason, now_utc=now_utc)
-            break
-
-        items_by_id = {item.cluster_id: item for item in items}
-        matched_ids: set[str] = set()
-        for rc in batch:
-            item = items_by_id.get(rc.cluster.cluster_id)
-            if item is not None:
-                store.save_cluster_analysis(model, rc.cluster.cluster_hash, item, now_utc=now_utc)
-                results[rc.cluster.cluster_id] = item
-                matched_ids.add(rc.cluster.cluster_id)
-
-        still_remaining = [
-            rc for rc in still_remaining if rc.cluster.cluster_id not in matched_ids
-        ]
-        if not matched_ids:
-            cooldown_delta, _ = classify_error_cooldown(ValueError("empty"))
-            store.set_model_cooldown(
-                model,
-                now_utc + cooldown_delta,
-                "empty_batch",
-                now_utc=now_utc,
-            )
-            break
-
-    return (results, still_remaining, api_calls)
-
-
 def analyze_clusters(
     ranked: list[RankedCluster],
     store: NewsStore,
@@ -304,6 +141,9 @@ def analyze_clusters(
     retry_delays: tuple[float, ...] = (2.0, 5.0),
     inter_batch_delay_s: float = 1.0,
     now_utc: datetime | None = None,
+    *,
+    transport: ModelTransport | None = None,
+    cooldown_store: CooldownStore | None = None,
 ) -> AnalysisResult:
     """Analyze selected clusters via SQLite cache + multi-model cascade -> --no-llm."""
     selected = select_clusters_for_analysis(
@@ -322,7 +162,7 @@ def analyze_clusters(
         )
 
     use_llm = not no_llm and not config.llm.no_llm and (
-        client is not None or bool(config.llm.api_key)
+        transport is not None or client is not None or bool(config.llm.api_key)
     )
     if not use_llm:
         return AnalysisResult(
@@ -353,29 +193,32 @@ def analyze_clusters(
         else:
             remaining.append(rc)
 
-    active_client = client or create_genai_client(config)
-    api_calls = 0
+    active_transport = coerce_model_transport(transport, client=client, config=config)
+    active_cooldowns = cooldown_store or store
 
-    for model in model_cascade:
-        if not remaining:
-            break
-        if store.is_model_in_cooldown(model, now_utc=check_now):
-            continue
+    def _on_match(rc: RankedCluster, item: ClusterAnalysisItem, model: str) -> None:
+        store.save_cluster_analysis(model, rc.cluster.cluster_hash, item, now_utc=check_now)
+        analyses[rc.cluster.cluster_id] = item
+        models_contributing.add(model)
 
-        batch_results, remaining, calls = _run_single_model_on_remaining(
-            remaining=remaining,
-            model=model,
-            store=store,
-            config=config,
-            client=active_client,
-            retry_delays=retry_delays,
-            inter_batch_delay_s=inter_batch_delay_s,
-            now_utc=check_now,
-        )
-        api_calls += calls
-        if batch_results:
-            analyses.update(batch_results)
-            models_contributing.add(model)
+    cascade_res = run_structured_batch_cascade(
+        remaining,
+        models=model_cascade,
+        transport=active_transport,
+        cooldown_store=active_cooldowns,
+        system_instruction=_SYSTEM_INSTRUCTION,
+        plain_json_guide=_PLAIN_JSON_GUIDE,
+        response_schema=BatchAnalysisResponse,
+        prompt_builder=lambda batch: _build_batch_prompt(batch, config.sources_by_id),
+        item_id=lambda rc: rc.cluster.cluster_id,
+        response_item_id=lambda item: item.cluster_id,
+        on_match=_on_match,
+        batch_size=config.llm.batch_size,
+        retry_delays=retry_delays,
+        inter_batch_delay_s=inter_batch_delay_s,
+        now_utc=check_now,
+    )
+    api_calls = cascade_res.api_calls_made
 
     ordered_models = [m for m in model_cascade if m in models_contributing] + sorted(
         models_contributing - set(model_cascade)

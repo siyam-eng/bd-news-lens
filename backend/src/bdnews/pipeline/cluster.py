@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 import hashlib
-import time
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import numpy as np
-from google.genai import types
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from bdnews.config import AppConfig
 from bdnews.models import Cluster, NormalizedArticle
-from bdnews.pipeline.genai_client import classify_error_cooldown, create_genai_client
+from bdnews.pipeline.genai_client import (
+    CooldownStore,
+    ModelTransport,
+    coerce_model_transport,
+    l2_normalize,
+    run_embedding_cascade,
+)
 from bdnews.pipeline.glossary import extract_canonical_tokens
 from bdnews.storage import NewsStore
 
-_EMBED_BATCH_SIZE = 50
 _MAX_CLUSTER_SPAN = timedelta(hours=48)
 _MIN_INTRA_CLUSTER_SIM = 0.68
 _OFFLINE_SAME_LANG_SIM = 0.42
@@ -30,13 +33,6 @@ def make_cluster_id(articles: list[NormalizedArticle]) -> str:
     """Compute a stable deterministic cluster ID from sorted member article IDs."""
     joined = "|".join(sorted(a.id for a in articles))
     return "c_" + hashlib.sha256(joined.encode()).hexdigest()[:12]
-
-
-def _l2_normalize(vec: np.ndarray) -> np.ndarray:
-    norm = float(np.linalg.norm(vec))
-    if norm <= 1e-12:
-        return vec.astype(np.float32)
-    return (vec / norm).astype(np.float32)
 
 
 def _split_by_time_span(
@@ -161,60 +157,12 @@ def _cluster_offline(articles: list[NormalizedArticle]) -> list[list[NormalizedA
     return list(groups_by_root.values())
 
 
-def _fetch_and_cache_embeddings(
-    articles: list[NormalizedArticle],
-    store: NewsStore,
-    model: str,
-    client: Any,
-    inter_batch_delay_s: float = 0.5,
-) -> dict[str, np.ndarray]:
-    article_ids = [a.id for a in articles]
-    missing_ids = store.get_missing_embedding_ids(article_ids, model)
-    by_id = {a.id: a for a in articles}
-
-    starts = list(range(0, len(missing_ids), _EMBED_BATCH_SIZE))
-    for idx, start in enumerate(starts):
-        if idx > 0 and inter_batch_delay_s > 0:
-            time.sleep(inter_batch_delay_s)
-        batch_ids = missing_ids[start : start + _EMBED_BATCH_SIZE]
-        contents = [
-            types.Content(
-                parts=[
-                    types.Part.from_text(
-                        text=f"{by_id[aid].title}\n{by_id[aid].snippet[:120]}".strip()
-                    )
-                ]
-            )
-            for aid in batch_ids
-        ]
-        response = client.models.embed_content(
-            model=model,
-            contents=contents,
-            config=types.EmbedContentConfig(
-                task_type="CLUSTERING",
-                output_dimensionality=768,
-            ),
-        )
-        embeddings = getattr(response, "embeddings", None) or []
-        if len(embeddings) != len(batch_ids):
-            raise RuntimeError(
-                f"Expected {len(batch_ids)} embeddings from {model}, got {len(embeddings)}"
-            )
-        to_save: dict[str, np.ndarray] = {}
-        for aid, emb in zip(batch_ids, embeddings, strict=True):
-            vec = _l2_normalize(np.asarray(emb.values, dtype=np.float32))
-            to_save[aid] = vec
-        store.save_embeddings(to_save, model)
-
-    return store.load_embeddings(article_ids, model)
-
-
 def _cluster_with_embeddings(
     articles: list[NormalizedArticle],
     vectors_by_id: dict[str, np.ndarray],
     threshold: float,
 ) -> list[list[NormalizedArticle]]:
-    matrix = np.vstack([_l2_normalize(vectors_by_id[a.id]) for a in articles])
+    matrix = np.vstack([l2_normalize(vectors_by_id[a.id]) for a in articles])
     sim_matrix = matrix @ matrix.T
 
     clustering = AgglomerativeClustering(
@@ -276,6 +224,9 @@ def cluster_articles(
     no_llm: bool = False,
     now_utc: datetime | None = None,
     inter_batch_delay_s: float = 0.5,
+    *,
+    transport: ModelTransport | None = None,
+    cooldown_store: CooldownStore | None = None,
 ) -> tuple[list[Cluster], str | None]:
     """Cluster articles across portals & languages, returning (clusters, embedding_model_used)."""
     if not articles:
@@ -284,39 +235,28 @@ def cluster_articles(
         return (_finalize_clusters([articles]), None)
 
     use_llm = not no_llm and not config.llm.no_llm and (
-        client is not None or bool(config.llm.api_key)
+        transport is not None or client is not None or bool(config.llm.api_key)
     )
 
     if use_llm:
-        active_client = client or create_genai_client(config)
-        check_now = now_utc or datetime.now(UTC)
-
-        for embed_model in config.llm.embedding_models:
-            if store.is_model_in_cooldown(embed_model, now_utc=check_now):
-                continue
-            try:
-                vectors = _fetch_and_cache_embeddings(
-                    articles,
-                    store,
-                    embed_model,
-                    active_client,
-                    inter_batch_delay_s=inter_batch_delay_s,
-                )
-                if len(vectors) == len(articles):
-                    groups = _cluster_with_embeddings(
-                        articles,
-                        vectors,
-                        threshold=config.llm.embedding_similarity_threshold,
-                    )
-                    return (_finalize_clusters(groups), embed_model)
-            except Exception as exc:
-                delta, reason = classify_error_cooldown(exc)
-                store.set_model_cooldown(
-                    embed_model,
-                    check_now + delta,
-                    reason,
-                    now_utc=check_now,
-                )
-                continue
+        active_transport = coerce_model_transport(transport, client=client, config=config)
+        vectors, embed_model = run_embedding_cascade(
+            articles,
+            embedding_models=config.llm.embedding_models,
+            transport=active_transport,
+            cooldown_store=cooldown_store or store,
+            embedding_store=store,
+            item_id=lambda a: a.id,
+            text_builder=lambda a: f"{a.title}\n{a.snippet[:120]}".strip(),
+            inter_batch_delay_s=inter_batch_delay_s,
+            now_utc=now_utc,
+        )
+        if vectors is not None and embed_model is not None:
+            groups = _cluster_with_embeddings(
+                articles,
+                vectors,
+                threshold=config.llm.embedding_similarity_threshold,
+            )
+            return (_finalize_clusters(groups), embed_model)
 
     return (_finalize_clusters(_cluster_offline(articles)), None)

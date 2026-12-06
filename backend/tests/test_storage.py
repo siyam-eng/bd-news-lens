@@ -9,7 +9,12 @@ from pathlib import Path
 import numpy as np
 
 from bdnews.models import ClusterAnalysisItem, NormalizedArticle, SourceRunRecord
-from bdnews.storage import NewsStore
+from bdnews.storage import (
+    _POSTGRES_SCHEMA_STATEMENTS,
+    _SQLITE_SCHEMA_STATEMENTS,
+    NEWS_TABLE_SPECS,
+    NewsStore,
+)
 
 
 def _make_article(
@@ -237,3 +242,50 @@ def test_composite_embedding_pk_migration_and_cooldowns(tmp_path: Path) -> None:
         assert best is not None
         assert best[0] == "gemini-3.6-flash"
         assert best[1].headline_en == "Pro headline"
+
+
+def test_news_table_specs_match_ddl_and_postgres_bytea() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        for stmt in _SQLITE_SCHEMA_STATEMENTS:
+            conn.execute(stmt)
+        tables = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert tables == {spec.name for spec in NEWS_TABLE_SPECS}
+
+        for spec in NEWS_TABLE_SPECS:
+            info = conn.execute(f"PRAGMA table_info({spec.name})").fetchall()
+            ddl_cols = tuple(row["name"] for row in info)
+            ddl_pks = tuple(
+                row["name"]
+                for row in sorted(info, key=lambda r: int(r["pk"]))
+                if int(row["pk"]) > 0
+            )
+            assert ddl_cols == spec.columns
+            assert ddl_pks == spec.conflict_cols
+    finally:
+        conn.close()
+
+    by_name = {spec.name: spec for spec in NEWS_TABLE_SPECS}
+    assert by_name["embeddings"].byte_cols == frozenset({"vector"})
+    assert len(_POSTGRES_SCHEMA_STATEMENTS) == len(_SQLITE_SCHEMA_STATEMENTS)
+    assert _POSTGRES_SCHEMA_STATEMENTS[:-1] == _SQLITE_SCHEMA_STATEMENTS[:-1]
+    assert "vector          BLOB NOT NULL" in _SQLITE_SCHEMA_STATEMENTS[-1]
+    assert "vector          BYTEA NOT NULL" in _POSTGRES_SCHEMA_STATEMENTS[-1]
+    assert (
+        _POSTGRES_SCHEMA_STATEMENTS[-1].replace("BYTEA", "BLOB")
+        == _SQLITE_SCHEMA_STATEMENTS[-1]
+    )
+
+
+def test_news_store_database_url_none_ignores_env(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@ep-env-pooler/neondb")
+    monkeypatch.setenv("DATABASE_URL_UNPOOLED", "postgresql://user:pass@ep-env/neondb")
+    with NewsStore(tmp_path / "isolated.db", database_url=None) as store:
+        assert store.backend == "sqlite"
+        assert store.db_path == tmp_path / "isolated.db"

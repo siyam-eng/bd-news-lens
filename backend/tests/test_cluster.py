@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
-from google.genai import types
+from fake_transport import FakeModelTransport
 
 from bdnews.config import AppConfig, LLMConfig, PerspectiveMeta, SourceConfig
 from bdnews.models import NormalizedArticle
@@ -66,28 +65,6 @@ def _art(
     )
 
 
-class _FakeEmbedModels:
-    def __init__(self, vec_map: dict[str, list[float]]) -> None:
-        self._vec_map = vec_map
-        self.calls = 0
-
-    def embed_content(
-        self, *, model: str, contents: list[types.Content], config: object
-    ) -> object:
-        self.calls += 1
-        items = []
-        for entry in contents:
-            assert isinstance(entry, types.Content)
-            text = (entry.parts[0].text or "") if entry.parts else ""
-            matched = [0.0, 0.0, 0.0, 1.0]
-            for prefix, vec in self._vec_map.items():
-                if prefix in text:
-                    matched = vec
-                    break
-            items.append(SimpleNamespace(values=matched))
-        return SimpleNamespace(embeddings=items)
-
-
 def test_embedding_clustering_merges_bilingual_caches_and_prevents_chaining(
     tmp_path: Path,
 ) -> None:
@@ -105,8 +82,8 @@ def test_embedding_clustering_merges_bilingual_caches_and_prevents_chaining(
     )
     a_bridge = _art("br1", "daily_star", "en", "Unrelated banking bridge item", now)
 
-    fake_models = _FakeEmbedModels(
-        {
+    transport = FakeModelTransport(
+        embed_vectors_by_substring={
             "নীতি সুদহার": [1.0, 0.0, 0.0, 0.0],
             "Bangladesh Bank raises": [0.99, 0.14, 0.0, 0.0],
             "Old policy rate": [0.99, 0.10, 0.0, 0.0],
@@ -114,22 +91,21 @@ def test_embedding_clustering_merges_bilingual_caches_and_prevents_chaining(
             "Unrelated banking": [0.64, 0.76, 0.0, 0.0],
         }
     )
-    fake_client = SimpleNamespace(models=fake_models)
 
     with NewsStore(tmp_path / "news.db") as store:
         store.upsert_articles([a_bn, a_en, a_old, a_bridge])
         clusters, used_model = cluster_articles(
-            [a_bn, a_en, a_old, a_bridge], store, cfg, client=fake_client
+            [a_bn, a_en, a_old, a_bridge], store, cfg, transport=transport
         )
 
         assert used_model == "gemini-embedding-2"
-        assert fake_models.calls == 1
+        assert len(transport.embed_calls) == 1
 
         # Second call uses SQLite cached vectors with zero API calls
         clusters2, _ = cluster_articles(
-            [a_bn, a_en, a_old, a_bridge], store, cfg, client=fake_client
+            [a_bn, a_en, a_old, a_bridge], store, cfg, transport=transport
         )
-        assert fake_models.calls == 1
+        assert len(transport.embed_calls) == 1
         assert clusters == clusters2
 
     by_size = sorted(clusters, key=lambda c: len(c.articles), reverse=True)
@@ -199,37 +175,26 @@ def test_embedding_cascade_falls_back_to_embedding_001_and_sets_cooldown(tmp_pat
     a1 = _art("a1", "prothom_alo", "bn", "নীতি সুদহার বৃদ্ধি", now)
     a2 = _art("a2", "daily_star", "en", "Policy rate hike", now)
 
-    class _QuotaError(Exception):
-        code = 429
-
-    class _CascadeEmbedModels:
-        def __init__(self) -> None:
-            self.models_called: list[str] = []
-
-        def embed_content(
-            self, *, model: str, contents: list[types.Content], config: object
-        ) -> object:
-            self.models_called.append(model)
-            if model == "gemini-embedding-2":
-                raise _QuotaError("429 RESOURCE_EXHAUSTED quota exceeded")
-            return SimpleNamespace(
-                embeddings=[SimpleNamespace(values=[1.0, 0.0, 0.0]) for _ in contents]
-            )
-
-    fake_models = _CascadeEmbedModels()
+    transport = FakeModelTransport(
+        embed_fail_models={"gemini-embedding-2"},
+        default_embed_vector=[1.0, 0.0, 0.0],
+    )
     with NewsStore(tmp_path / "news.db") as store:
         store.upsert_articles([a1, a2])
         clusters, used_model = cluster_articles(
             [a1, a2],
             store,
             cfg,
-            client=SimpleNamespace(models=fake_models),
+            transport=transport,
             now_utc=now,
             inter_batch_delay_s=0.0,
         )
 
         assert used_model == "gemini-embedding-001"
-        assert fake_models.models_called == ["gemini-embedding-2", "gemini-embedding-001"]
+        assert [m for m, _, _ in transport.embed_calls] == [
+            "gemini-embedding-2",
+            "gemini-embedding-001",
+        ]
         assert len(clusters) == 1
         assert store.is_model_in_cooldown("gemini-embedding-2", now_utc=now) is True
         assert store.is_model_in_cooldown("gemini-embedding-001", now_utc=now) is False

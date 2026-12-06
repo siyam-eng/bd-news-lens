@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
+
+from fake_transport import FakeModelError, FakeModelTransport
 
 from bdnews.config import AppConfig, LLMConfig, PerspectiveMeta, SourceConfig
 from bdnews.models import (
@@ -103,44 +104,31 @@ def _ranked(idx: int, *, is_blindspot: bool = False) -> RankedCluster:
     )
 
 
-class _QuotaError(Exception):
-    def __init__(self, msg: str = "429 RESOURCE_EXHAUSTED") -> None:
-        super().__init__(msg)
-        self.code = 429
+def _extract_cids(contents: str) -> list[str]:
+    return [
+        line.split()[2]
+        for line in contents.splitlines()
+        if line.startswith("=== CLUSTER ")
+    ]
 
 
-class _FakeModels:
-    def __init__(self, fail_models: set[str] | None = None) -> None:
-        self.fail_models = fail_models or set()
-        self.calls: list[tuple[str, list[str]]] = []
-
-    def generate_content(self, *, model: str, contents: str, config: object) -> object:
-        # Extract cluster_ids mentioned in prompt
-        cids = [
-            line.split()[2]
-            for line in contents.splitlines()
-            if line.startswith("=== CLUSTER ")
-        ]
-        self.calls.append((model, cids))
-        if model in self.fail_models:
-            raise _QuotaError(f"429 RESOURCE_EXHAUSTED on {model}")
-
-        items = [
-            ClusterAnalysisItem(
-                cluster_id=cid,
-                headline_en=f"Policy update {cid}",
-                headline_bn=f"নীতি আপডেট {cid}",
-                summary_en="Central bank adjusted rates. Markets reacted steadily.",
-                summary_bn="কেন্দ্রীয় ব্যাংক সুদহার সমন্বয় করেছে। বাজারে স্থিতিশীল প্রতিক্রিয়া দেখা গেছে।",
-                topic="Economy",
-                significance=4,
-                is_low_value=False,
-                framing_en=["Prothom Alo led with inflation; TBS focused on borrowing cost."],
-                framing_bn=["প্রথম আলো মূল্যস্ফীতি ও টিবিএস ঋণ ব্যয়কে গুরুত্ব দিয়েছে।"],
-            )
-            for cid in cids
-        ]
-        return SimpleNamespace(parsed=BatchAnalysisResponse(items=items))
+def _analysis_response_for_cids(cids: list[str]) -> BatchAnalysisResponse:
+    items = [
+        ClusterAnalysisItem(
+            cluster_id=cid,
+            headline_en=f"Policy update {cid}",
+            headline_bn=f"নীতি আপডেট {cid}",
+            summary_en="Central bank adjusted rates. Markets reacted steadily.",
+            summary_bn="কেন্দ্রীয় ব্যাংক সুদহার সমন্বয় করেছে। বাজারে স্থিতিশীল প্রতিক্রিয়া দেখা গেছে।",
+            topic="Economy",
+            significance=4,
+            is_low_value=False,
+            framing_en=["Prothom Alo led with inflation; TBS focused on borrowing cost."],
+            framing_bn=["প্রথম আলো মূল্যস্ফীতি ও টিবিএস ঋণ ব্যয়কে গুরুত্ব দিয়েছে।"],
+        )
+        for cid in cids
+    ]
+    return BatchAnalysisResponse(items=items)
 
 
 def test_select_clusters_includes_top_plus_extra_blindspots() -> None:
@@ -153,15 +141,18 @@ def test_select_clusters_includes_top_plus_extra_blindspots() -> None:
 def test_batching_and_sqlite_cache_hits(tmp_path: Path) -> None:
     cfg = _cfg(batch_size=2)
     ranked = [_ranked(i) for i in range(3)]
-    fake_models = _FakeModels()
-    fake_client = SimpleNamespace(models=fake_models)
+    transport = FakeModelTransport(
+        generate_handler=lambda _model, contents, _cfg: _analysis_response_for_cids(
+            _extract_cids(contents)
+        )
+    )
 
     with NewsStore(tmp_path / "news.db") as store:
         res1 = analyze_clusters(
             ranked,
             store,
             cfg,
-            client=fake_client,
+            transport=transport,
             retry_delays=(0.0,),
             inter_batch_delay_s=0.0,
         )
@@ -176,13 +167,13 @@ def test_batching_and_sqlite_cache_hits(tmp_path: Path) -> None:
             ranked,
             store,
             cfg,
-            client=fake_client,
+            transport=transport,
             retry_delays=(0.0,),
             inter_batch_delay_s=0.0,
         )
         assert res2.api_calls_made == 0
         assert res2.cache_hits == 3
-        assert len(fake_models.calls) == 2
+        assert len(transport.generate_calls) == 2
 
 
 def test_three_tier_degradation_neon_to_hydrogen_to_no_llm(tmp_path: Path) -> None:
@@ -190,13 +181,18 @@ def test_three_tier_degradation_neon_to_hydrogen_to_no_llm(tmp_path: Path) -> No
     ranked = [_ranked(0), _ranked(1)]
 
     # Neon fails (429) -> Hydrogen succeeds
-    fake_client_t2 = SimpleNamespace(models=_FakeModels(fail_models={"gemini-4-neon"}))
+    transport_t2 = FakeModelTransport(
+        fail_generate_models={"gemini-4-neon"},
+        generate_handler=lambda _model, contents, _cfg: _analysis_response_for_cids(
+            _extract_cids(contents)
+        ),
+    )
     with NewsStore(tmp_path / "t2.db") as store:
         res_t2 = analyze_clusters(
             ranked,
             store,
             cfg,
-            client=fake_client_t2,
+            transport=transport_t2,
             retry_delays=(0.0,),
             inter_batch_delay_s=0.0,
         )
@@ -205,15 +201,15 @@ def test_three_tier_degradation_neon_to_hydrogen_to_no_llm(tmp_path: Path) -> No
         assert res_t2.stories_analyzed == 2
 
     # Both Neon and Hydrogen fail -> degrades cleanly to no_llm
-    fake_client_t3 = SimpleNamespace(
-        models=_FakeModels(fail_models={"gemini-4-neon", "gemini-4-hydrogen"})
+    transport_t3 = FakeModelTransport(
+        fail_generate_models={"gemini-4-neon", "gemini-4-hydrogen"},
     )
     with NewsStore(tmp_path / "t3.db") as store:
         res_t3 = analyze_clusters(
             ranked,
             store,
             cfg,
-            client=fake_client_t3,
+            transport=transport_t3,
             retry_delays=(0.0,),
             inter_batch_delay_s=0.0,
         )
@@ -249,42 +245,25 @@ def test_multi_model_cascade_partial_completion_and_cross_model_cache(tmp_path: 
     )
     ranked = [_ranked(0), _ranked(1)]
 
-    class _UnavailableError(Exception):
-        code = 503
+    def _partial_handler(model: str, contents: str, _cfg: object) -> BatchAnalysisResponse:
+        cids = _extract_cids(contents)
+        if model == "gemini-4-neon":
+            raise FakeModelError("429 RESOURCE_EXHAUSTED limit: 0", code=429)
+        if model == "gemini-4-hydrogen":
+            if cids == ["c_0"]:
+                return _analysis_response_for_cids(cids)
+            raise FakeModelError("503 UNAVAILABLE", code=503)
+        if model == "gemini-3.6-flash":
+            return _analysis_response_for_cids(cids)
+        raise AssertionError(f"Unexpected call to {model}")
 
-    class _PartialModels:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, list[str]]] = []
-
-        def generate_content(self, *, model: str, contents: str, config: object) -> object:
-            cids = [
-                line.split()[2]
-                for line in contents.splitlines()
-                if line.startswith("=== CLUSTER ")
-            ]
-            self.calls.append((model, cids))
-            if model == "gemini-4-neon":
-                raise _QuotaError("429 RESOURCE_EXHAUSTED limit: 0")
-            if model == "gemini-4-hydrogen":
-                # Succeeds on first cluster, then hits 503 on second batch
-                if cids == ["c_0"]:
-                    return _FakeModels().generate_content(
-                        model=model, contents=contents, config=config
-                    )
-                raise _UnavailableError("503 UNAVAILABLE")
-            if model == "gemini-3.6-flash":
-                return _FakeModels().generate_content(
-                    model=model, contents=contents, config=config
-                )
-            raise AssertionError(f"Unexpected call to {model}")
-
-    partial_models = _PartialModels()
+    transport = FakeModelTransport(generate_handler=_partial_handler)
     with NewsStore(tmp_path / "cascade.db") as store:
         res1 = analyze_clusters(
             ranked,
             store,
             cfg,
-            client=SimpleNamespace(models=partial_models),
+            transport=transport,
             retry_delays=(0.0,),
             inter_batch_delay_s=0.0,
             now_utc=now,
@@ -302,7 +281,7 @@ def test_multi_model_cascade_partial_completion_and_cross_model_cache(tmp_path: 
             ranked,
             store,
             cfg,
-            client=SimpleNamespace(models=partial_models),
+            transport=transport,
             retry_delays=(0.0,),
             inter_batch_delay_s=0.0,
             now_utc=now,
@@ -325,45 +304,34 @@ def test_gemma_plain_text_json_fence_fallback(tmp_path: Path) -> None:
     )
     ranked = [_ranked(0)]
 
-    class _StructuredUnsupported(Exception):
-        code = 400
+    item = ClusterAnalysisItem(
+        cluster_id="c_0",
+        headline_en="Gemma English headline",
+        headline_bn="জেমা বাংলা শিরোনাম",
+        summary_en="Summary one. Summary two.",
+        summary_bn="বাক্য এক। বাক্য দুই।",
+        topic="Economy",
+        significance=4,
+        is_low_value=False,
+        framing_en=["Prothom Alo vs TBS framing."],
+        framing_bn=["প্রথম আলো বনাম টিবিএস।"],
+    )
+    fenced = f"```json\n{BatchAnalysisResponse(items=[item]).model_dump_json()}\n```"
 
-    class _GemmaModels:
-        def __init__(self) -> None:
-            self.attempts = 0
-
-        def generate_content(self, *, model: str, contents: str, config: object) -> object:
-            self.attempts += 1
-            if getattr(config, "response_mime_type", None) == "application/json":
-                raise _StructuredUnsupported(
-                    "400 INVALID_ARGUMENT: Developer instruction is not enabled"
-                )
-            item = ClusterAnalysisItem(
-                cluster_id="c_0",
-                headline_en="Gemma English headline",
-                headline_bn="জেমা বাংলা শিরোনাম",
-                summary_en="Summary one. Summary two.",
-                summary_bn="বাক্য এক। বাক্য দুই।",
-                topic="Economy",
-                significance=4,
-                is_low_value=False,
-                framing_en=["Prothom Alo vs TBS framing."],
-                framing_bn=["প্রথম আলো বনাম টিবিএস।"],
-            )
-            fenced = f"```json\n{BatchAnalysisResponse(items=[item]).model_dump_json()}\n```"
-            return SimpleNamespace(parsed=None, text=fenced)
-
-    gemma_models = _GemmaModels()
+    transport = FakeModelTransport(
+        reject_structured_models={"gemma-4-31b-it"},
+        generate_responses=[fenced],
+    )
     with NewsStore(tmp_path / "gemma.db") as store:
         res = analyze_clusters(
             ranked,
             store,
             cfg,
-            client=SimpleNamespace(models=gemma_models),
+            transport=transport,
             retry_delays=(0.0,),
             inter_batch_delay_s=0.0,
         )
-        assert gemma_models.attempts == 2
+        assert len(transport.generate_calls) == 2
         assert res.llm_mode == "full"
         assert res.analysis_model_used == "gemma-4-31b-it"
         assert res.analyses_by_cluster["c_0"].headline_bn == "জেমা বাংলা শিরোনাম"

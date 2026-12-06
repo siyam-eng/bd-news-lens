@@ -30,6 +30,12 @@ from bdnews.models import (
 )
 from bdnews.pipeline.analyze import AnalysisResult, analyze_clusters, fallback_native_fields
 from bdnews.pipeline.cluster import cluster_articles
+from bdnews.pipeline.genai_client import (
+    CompositeCooldownStore,
+    CooldownStore,
+    LazySqliteCooldownStore,
+    ModelTransport,
+)
 from bdnews.pipeline.rank import rank_clusters
 from bdnews.storage import NewsStore
 
@@ -205,6 +211,9 @@ async def run_pipeline_async(
     stage_callback: Callable[[PipelineStage, str | None], None] | None = None,
     http_client: httpx.AsyncClient | None = None,
     genai_client: Any | None = None,
+    model_transport: ModelTransport | None = None,
+    cooldown_store: CooldownStore | None = None,
+    editorials_db_path: Path | None = None,
     polite_delay_s: float = 0.4,
     retry_delays: tuple[float, ...] = (2.0, 5.0),
     now_utc: datetime | None = None,
@@ -224,6 +233,18 @@ async def run_pipeline_async(
             stage_callback(stage, detail)
 
     with NewsStore(db_path, database_url=database_url, unpooled_url=unpooled_url) as store:
+        effective_cooldown_store: CooldownStore = store
+        if cooldown_store is not None:
+            effective_cooldown_store = cooldown_store
+        elif (
+            store.backend == "sqlite"
+            and editorials_db_path is not None
+            and editorials_db_path != db_path
+        ):
+            effective_cooldown_store = CompositeCooldownStore(
+                [store, LazySqliteCooldownStore(editorials_db_path, create_on_write=False)]
+            )
+
         _emit("ingesting", f"Syncing {len(config.sources)} portals")
         _, source_records = await ingest_all_sources(
             config=config,
@@ -249,6 +270,8 @@ async def run_pipeline_async(
             genai_client,
             effective_no_llm,
             timestamp,
+            transport=model_transport,
+            cooldown_store=effective_cooldown_store,
         )
 
         _emit("ranking", f"Scoring {len(clusters)} story clusters")
@@ -270,6 +293,8 @@ async def run_pipeline_async(
             retry_delays,
             1.0,
             timestamp,
+            transport=model_transport,
+            cooldown_store=effective_cooldown_store,
         )
 
         llm_metrics = {
@@ -315,6 +340,9 @@ def run_pipeline(
     stage_callback: Callable[[PipelineStage, str | None], None] | None = None,
     http_client: httpx.AsyncClient | None = None,
     genai_client: Any | None = None,
+    model_transport: ModelTransport | None = None,
+    cooldown_store: CooldownStore | None = None,
+    editorials_db_path: Path | None = None,
     polite_delay_s: float = 0.4,
     retry_delays: tuple[float, ...] = (2.0, 5.0),
     now_utc: datetime | None = None,
@@ -331,6 +359,9 @@ def run_pipeline(
             stage_callback=stage_callback,
             http_client=http_client,
             genai_client=genai_client,
+            model_transport=model_transport,
+            cooldown_store=cooldown_store,
+            editorials_db_path=editorials_db_path,
             polite_delay_s=polite_delay_s,
             retry_delays=retry_delays,
             now_utc=now_utc,

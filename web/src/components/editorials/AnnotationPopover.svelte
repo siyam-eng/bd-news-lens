@@ -17,7 +17,7 @@
     initialNoteType: NoteType;
     initialThemeId: string | null;
     themes: BcsThemeMeta[];
-    saving: boolean;
+    saving?: boolean;
     error: string | null;
     onSwitchScope: (scope: "word" | "sentence") => void;
     onSave: (payload: {
@@ -37,7 +37,7 @@
     initialNoteType,
     initialThemeId,
     themes,
-    saving,
+    saving = false,
     error,
     onSwitchScope,
     onSave,

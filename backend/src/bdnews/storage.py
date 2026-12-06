@@ -9,8 +9,19 @@ from pathlib import Path
 
 import numpy as np
 
-from bdnews.db import Database, DbBackend, is_postgres_url
+from bdnews.db import (
+    MODEL_COOLDOWN_CONFLICT_UPDATE,
+    Database,
+    DbBackend,
+    TableSpec,
+    from_iso_utc,
+    resolve_store_target,
+    to_iso_utc,
+)
 from bdnews.models import ClusterAnalysisItem, NormalizedArticle, SourceRunRecord
+
+_to_iso_utc = to_iso_utc
+_from_iso_utc = from_iso_utc
 
 _COMMON_TABLES = [
     """
@@ -94,14 +105,59 @@ _POSTGRES_SCHEMA_STATEMENTS = [
     """,
 ]
 
-
-def _to_iso_utc(dt: datetime) -> str:
-    aware = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-    return aware.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _from_iso_utc(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+NEWS_TABLE_SPECS: tuple[TableSpec, ...] = (
+    TableSpec(
+        name="articles",
+        columns=(
+            "id",
+            "source_id",
+            "org_group",
+            "language",
+            "url",
+            "title",
+            "snippet",
+            "section",
+            "homepage_rank",
+            "published_at",
+            "fetched_at",
+            "last_seen_at",
+        ),
+        conflict_cols=("id",),
+    ),
+    TableSpec(
+        name="embeddings",
+        columns=("article_id", "model", "dims", "vector", "created_at"),
+        conflict_cols=("article_id", "model"),
+        byte_cols=frozenset({"vector"}),
+    ),
+    TableSpec(
+        name="cluster_analyses",
+        columns=("cache_key", "model", "cluster_hash", "payload_json", "created_at"),
+        conflict_cols=("cache_key",),
+    ),
+    TableSpec(
+        name="model_cooldowns",
+        columns=("model", "cooldown_until", "reason", "updated_at"),
+        conflict_cols=("model",),
+        on_conflict_update=MODEL_COOLDOWN_CONFLICT_UPDATE,
+    ),
+    TableSpec(
+        name="source_runs",
+        columns=(
+            "run_id",
+            "source_id",
+            "status",
+            "articles_found",
+            "new_articles",
+            "etag",
+            "last_modified",
+            "latency_ms",
+            "error_message",
+            "checked_at",
+        ),
+        conflict_cols=("run_id", "source_id"),
+    ),
+)
 
 
 def _analysis_cache_key(model: str, cluster_hash: str) -> str:
@@ -118,17 +174,15 @@ class NewsStore:
         database_url: str | None = None,
         unpooled_url: str | None = None,
     ) -> None:
-        effective_url = database_url
-        effective_path: Path | None = None
-        if isinstance(db_path, str) and is_postgres_url(db_path):
-            effective_url = db_path
-        elif db_path is not None:
-            effective_path = Path(db_path)
-
+        effective_path, effective_url, effective_unpooled = resolve_store_target(
+            db_path,
+            database_url=database_url,
+            unpooled_url=unpooled_url,
+        )
         self._db = Database(
             db_path=effective_path,
             database_url=effective_url,
-            unpooled_url=unpooled_url,
+            unpooled_url=effective_unpooled,
         )
         self.db_path = self._db.db_path
         statements = (

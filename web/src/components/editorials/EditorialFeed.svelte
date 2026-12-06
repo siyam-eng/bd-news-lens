@@ -1,23 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import {
-    fetchEditorialsMeta,
-    listEditorials,
-    refreshEditorials,
-    triggerEditorialGrading,
-    updateEditorial,
-  } from "../../lib/editorialApi";
-  import {
-    fetchMetaCached,
-    getCachedFeed,
-    getCachedMeta,
-    invalidateFeedCaches,
-    patchCachedArticleSummary,
-    prefetchArticle,
-    setCachedArticle,
-    setCachedFeed,
-    setCachedMeta,
-  } from "../../lib/editorialCache";
+  import { getEditorialSession } from "../../lib/editorialSession";
   import {
     ANALYTICAL_MODE_META,
     ANALYTICAL_MODE_ORDER,
@@ -58,7 +41,8 @@
   let error: string | null = $state(null);
   let refreshError: string | null = $state(null);
   let importModalOpen = $state(false);
-  const bookmarkRevs = new Map<string, number>();
+
+  const session = getEditorialSession();
 
   const FILTERS_STORAGE_KEY = "bdnews-editorial-filters";
 
@@ -208,7 +192,7 @@
   }
 
   function buildFeedCacheKey(): string {
-    return JSON.stringify({
+    return session.buildFeedCacheKey({
       scope,
       theme,
       sourceId,
@@ -218,7 +202,7 @@
       analyticalMode,
       bcsPaper,
       sort,
-      q: searchQuery.trim(),
+      q: searchQuery,
     });
   }
 
@@ -228,7 +212,7 @@
 
     if (reset) {
       error = null;
-      const cached = getCachedFeed(cacheKey);
+      const cached = session.getCachedFeed(cacheKey);
       if (cached) {
         articles = cached.articles;
         total = cached.total;
@@ -245,12 +229,12 @@
 
     try {
       const offset = reset ? 0 : articles.length;
-      const resp = await listEditorials(buildParams(offset));
+      const resp = await session.loadFeed(buildParams(offset), cacheKey, {
+        appendTo: reset ? undefined : articles,
+      });
       if (destroyed || seq !== requestSeq) return;
       total = resp.total;
-      const nextArticles = reset ? resp.articles : [...articles, ...resp.articles];
-      articles = nextArticles;
-      setCachedFeed(cacheKey, { total: resp.total, articles: nextArticles });
+      articles = resp.articles;
     } catch (err) {
       if (destroyed || seq !== requestSeq) return;
       error = err instanceof Error ? err.message : "Failed to load editorials";
@@ -280,10 +264,9 @@
   async function pollMetaOnce() {
     if (destroyed) return;
     try {
-      const nextMeta = await fetchEditorialsMeta();
+      const nextMeta = await session.fetchMeta(true);
       if (destroyed) return;
       meta = nextMeta;
-      setCachedMeta(nextMeta);
       if (nextMeta.refreshing || nextMeta.grading) {
         schedulePoll();
       } else {
@@ -291,7 +274,7 @@
         if (nextMeta.last_error || nextMeta.last_grade_error) {
           refreshError = nextMeta.last_error || nextMeta.last_grade_error || null;
         }
-        invalidateFeedCaches();
+        session.invalidateFeedCaches();
         await loadArticles(true);
       }
     } catch (err) {
@@ -304,11 +287,12 @@
   async function handleRefresh() {
     refreshError = null;
     try {
-      const res = await refreshEditorials();
+      const res = await session.refreshEditorials();
       if (res.started || res.conflict) {
-        const nextMeta = await fetchEditorialsMeta();
+        const nextMeta = await session.fetchMeta(true);
         if (destroyed) return;
         meta = { ...nextMeta, refreshing: true };
+        session.setCachedMeta(meta);
         schedulePoll();
       }
     } catch (err) {
@@ -319,11 +303,12 @@
   async function handleDeepGrade() {
     refreshError = null;
     try {
-      const res = await triggerEditorialGrading();
+      const res = await session.triggerGrading();
       if (res.started || res.conflict) {
-        const nextMeta = await fetchEditorialsMeta();
+        const nextMeta = await session.fetchMeta(true);
         if (destroyed) return;
         meta = { ...nextMeta, grading: true };
+        session.setCachedMeta(meta);
         schedulePoll();
       }
     } catch (err) {
@@ -332,41 +317,13 @@
   }
 
   function toggleBookmark(article: EditorialArticleSummary) {
-    const targetId = article.id;
-    const prevBookmarked = article.is_bookmarked;
-    const nextBookmarked = !prevBookmarked;
-    const nextRev = (bookmarkRevs.get(targetId) ?? 0) + 1;
-    bookmarkRevs.set(targetId, nextRev);
     error = null;
-
-    articles = articles.map((item) =>
-      item.id === targetId ? { ...item, is_bookmarked: nextBookmarked } : item
-    );
-    patchCachedArticleSummary(targetId, { is_bookmarked: nextBookmarked });
-
-    void updateEditorial(targetId, {
-      is_bookmarked: nextBookmarked,
-    })
-      .then((updated) => {
-        if (bookmarkRevs.get(targetId) !== nextRev) return;
-        articles = articles.map((item) =>
-          item.id === targetId
-            ? { ...item, is_bookmarked: updated.is_bookmarked, is_read: updated.is_read }
-            : item
-        );
-        patchCachedArticleSummary(targetId, {
-          is_bookmarked: updated.is_bookmarked,
-          is_read: updated.is_read,
-        });
-      })
-      .catch((err) => {
-        if (bookmarkRevs.get(targetId) !== nextRev) return;
-        articles = articles.map((item) =>
-          item.id === targetId ? { ...item, is_bookmarked: prevBookmarked } : item
-        );
-        patchCachedArticleSummary(targetId, { is_bookmarked: prevBookmarked });
-        error = err instanceof Error ? err.message : "Failed to update bookmark";
-      });
+    void session.toggleBookmark(article.id, article).then((res) => {
+      if (destroyed) return;
+      if (!res.ok && !res.stale) {
+        error = res.error ?? "Failed to update bookmark";
+      }
+    });
   }
 
   function applyFilterChange() {
@@ -431,14 +388,26 @@
   }
 
   onMount(() => {
-    const existingMeta = getCachedMeta();
+    const existingMeta = session.getCachedMeta();
     if (existingMeta) {
       meta = existingMeta;
     }
+    const unsubscribe = session.subscribe(() => {
+      if (destroyed) return;
+      const latestMeta = session.getCachedMeta();
+      if (latestMeta) {
+        meta = latestMeta;
+      }
+      const cached = session.getCachedFeed(buildFeedCacheKey());
+      if (cached && !loading) {
+        articles = cached.articles;
+        total = cached.total;
+      }
+    });
     void (async () => {
       try {
         const [loadedMeta] = await Promise.all([
-          fetchMetaCached(),
+          session.fetchMeta(),
           loadArticles(true),
         ]);
         if (destroyed) return;
@@ -453,6 +422,7 @@
         }
       }
     })();
+    return unsubscribe;
   });
 
   onDestroy(() => {
@@ -853,8 +823,8 @@
         <article
           class="editorial-card"
           class:is-read={article.is_read}
-          onmouseenter={() => prefetchArticle(article.id)}
-          onfocusin={() => prefetchArticle(article.id)}
+          onmouseenter={() => session.prefetchArticle(article.id)}
+          onfocusin={() => session.prefetchArticle(article.id)}
         >
           <div class="card-meta">
             {#if g}
@@ -1011,8 +981,6 @@
     onClose={() => (importModalOpen = false)}
     onSaved={(saved) => {
       importModalOpen = false;
-      setCachedArticle(saved);
-      invalidateFeedCaches();
       onSelectArticle(saved.id);
     }}
   />

@@ -10,7 +10,17 @@ from typing import Any
 from uuid import uuid4
 
 from bdnews.config import Language
-from bdnews.db import Database, DbBackend, DbSession, is_postgres_url
+from bdnews.db import (
+    MODEL_COOLDOWN_CONFLICT_UPDATE,
+    Database,
+    DbBackend,
+    DbSession,
+    TableSpec,
+    from_iso_utc,
+    json_array_contains_expr,
+    resolve_store_target,
+    to_iso_utc,
+)
 from bdnews.editorials.config import EditorialScope
 from bdnews.editorials.extractor import strip_markdown_block
 from bdnews.editorials.grader import grade_editorial_heuristic
@@ -127,7 +137,7 @@ _SCHEMA_STATEMENTS = [
         "ON editorial_grades(priority_tier, total_score DESC)"
     ),
     """
-    CREATE TABLE IF NOT EXISTS editorial_model_cooldowns (
+    CREATE TABLE IF NOT EXISTS model_cooldowns (
         model           TEXT PRIMARY KEY,
         cooldown_until  TEXT NOT NULL,
         reason          TEXT NOT NULL,
@@ -135,6 +145,108 @@ _SCHEMA_STATEMENTS = [
     )
     """,
 ]
+
+EDITORIAL_TABLE_SPECS: tuple[TableSpec, ...] = (
+    TableSpec(
+        name="editorial_articles",
+        columns=(
+            "id",
+            "source_id",
+            "source_name",
+            "scope",
+            "language",
+            "url",
+            "title",
+            "author",
+            "published_at",
+            "fetched_at",
+            "word_count",
+            "reading_time_min",
+            "summary",
+            "paragraphs_json",
+            "themes_json",
+            "is_manual",
+            "is_read",
+            "is_bookmarked",
+        ),
+        conflict_cols=("id",),
+    ),
+    TableSpec(
+        name="editorial_grades",
+        columns=(
+            "article_id",
+            "total_score",
+            "priority_tier",
+            "relevance_score",
+            "bd_relevance",
+            "global_influence",
+            "analytical_depth_score",
+            "author_authority_score",
+            "essay_craft_score",
+            "author_type",
+            "author_bio",
+            "analytical_mode",
+            "bcs_papers_json",
+            "verdict",
+            "grading_source",
+            "grading_model",
+            "graded_at",
+        ),
+        conflict_cols=("article_id",),
+    ),
+    TableSpec(
+        name="editorial_annotations",
+        columns=(
+            "id",
+            "article_id",
+            "paragraph_index",
+            "start_offset",
+            "end_offset",
+            "quote_text",
+            "note_type",
+            "theme_id",
+            "note_body",
+            "created_at",
+            "updated_at",
+        ),
+        conflict_cols=("id",),
+    ),
+    TableSpec(
+        name="editorial_runs",
+        columns=(
+            "run_id",
+            "source_id",
+            "status",
+            "articles_found",
+            "new_articles",
+            "latency_ms",
+            "error_message",
+            "checked_at",
+        ),
+        conflict_cols=("run_id", "source_id"),
+    ),
+    TableSpec(
+        name="model_cooldowns",
+        columns=("model", "cooldown_until", "reason", "updated_at"),
+        conflict_cols=("model",),
+        legacy_source_tables=("editorial_model_cooldowns",),
+        on_conflict_update=MODEL_COOLDOWN_CONFLICT_UPDATE,
+    ),
+)
+
+_ARTICLE_SUMMARY_COLS = """
+    a.id, a.source_id, a.source_name, a.scope, a.language, a.url,
+    a.title, a.author, a.published_at, a.fetched_at, a.word_count,
+    a.reading_time_min, a.summary, a.themes_json, a.is_manual,
+    a.is_read, a.is_bookmarked
+"""
+
+_ARTICLE_DETAIL_COLS = """
+    a.id, a.source_id, a.source_name, a.scope, a.language, a.url,
+    a.title, a.author, a.published_at, a.fetched_at, a.word_count,
+    a.reading_time_min, a.summary, a.paragraphs_json, a.themes_json,
+    a.is_manual, a.is_read, a.is_bookmarked
+"""
 
 _GRADE_SELECT_COLS = """
     g.total_score AS grade_total_score,
@@ -196,13 +308,27 @@ _SORT_SQL: dict[EditorialSort, str] = {
 }
 
 
-def _to_iso_utc(dt: datetime) -> str:
-    aware = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-    return aware.strftime("%Y-%m-%dT%H:%M:%SZ")
+_to_iso_utc = to_iso_utc
+_from_iso_utc = from_iso_utc
 
 
-def _from_iso_utc(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+def _pg_article_detail_sql(
+    *, from_table: str = "editorial_articles", where_clause: str = ""
+) -> str:
+    where_sql = f"\nWHERE {where_clause}" if where_clause else ""
+    return f"""
+        SELECT {_ARTICLE_DETAIL_COLS},
+               {_GRADE_SELECT_COLS},
+               {_PG_ANNOTATIONS_SUBQUERY}
+        FROM {from_table} a
+        LEFT JOIN editorial_grades g ON g.article_id = a.id{where_sql}
+    """
+
+
+def _detail_from_pg_row(row: Mapping[str, Any] | None) -> EditorialArticleDetail | None:
+    if row is None:
+        return None
+    return _row_to_detail(row, _parse_annotations_json(row["annotations_json"]))
 
 
 def _escape_like(term: str) -> str:
@@ -372,21 +498,41 @@ class EditorialStore:
         database_url: str | None = None,
         unpooled_url: str | None = None,
     ) -> None:
-        effective_url = database_url
-        effective_path: Path | None = None
-        if isinstance(db_path, str) and is_postgres_url(db_path):
-            effective_url = db_path
-        elif db_path is not None:
-            effective_path = Path(db_path)
-
+        effective_path, effective_url, effective_unpooled = resolve_store_target(
+            db_path,
+            database_url=database_url,
+            unpooled_url=unpooled_url,
+        )
         self._db = Database(
             db_path=effective_path,
             database_url=effective_url,
-            unpooled_url=unpooled_url,
+            unpooled_url=effective_unpooled,
         )
         self.db_path = self._db.db_path
         self._db.run_ddl(_SCHEMA_STATEMENTS)
+        if self._db.backend == "sqlite":
+            self._migrate_legacy_model_cooldowns()
         self.ensure_heuristic_grades()
+
+    def _migrate_legacy_model_cooldowns(self) -> None:
+        """Migrate rows from legacy SQLite editorial_model_cooldowns into model_cooldowns."""
+        with self._db.transaction() as tx:
+            exists = tx.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'editorial_model_cooldowns'"
+            ).fetchone()
+            if exists is None:
+                return
+            tx.execute(
+                f"""
+                INSERT INTO model_cooldowns (model, cooldown_until, reason, updated_at)
+                SELECT model, cooldown_until, reason, updated_at
+                FROM editorial_model_cooldowns
+                WHERE 1 = 1
+                ON CONFLICT (model) DO UPDATE SET {MODEL_COOLDOWN_CONFLICT_UPDATE}
+                """
+            )
+            tx.execute("DROP TABLE editorial_model_cooldowns")
 
     @property
     def backend(self) -> DbBackend:
@@ -620,13 +766,7 @@ class EditorialStore:
             clauses.append("a.source_id = ?")
             params.append(source_id)
         if theme:
-            if self._db.backend == "postgres":
-                clauses.append(
-                    "EXISTS (SELECT 1 FROM jsonb_array_elements_text(a.themes_json::jsonb) AS elem "
-                    "WHERE elem = ?)"
-                )
-            else:
-                clauses.append("EXISTS (SELECT 1 FROM json_each(a.themes_json) WHERE value = ?)")
+            clauses.append(json_array_contains_expr("a.themes_json", self._db.backend))
             params.append(theme)
         if bookmarked is True:
             clauses.append("a.is_bookmarked = 1")
@@ -646,16 +786,7 @@ class EditorialStore:
             clauses.append("g.analytical_mode = ?")
             params.append(analytical_mode)
         if bcs_paper is not None:
-            if self._db.backend == "postgres":
-                clauses.append(
-                    "EXISTS (SELECT 1 "
-                    "FROM jsonb_array_elements_text(g.bcs_papers_json::jsonb) AS elem "
-                    "WHERE elem = ?)"
-                )
-            else:
-                clauses.append(
-                    "EXISTS (SELECT 1 FROM json_each(g.bcs_papers_json) WHERE value = ?)"
-                )
+            clauses.append(json_array_contains_expr("g.bcs_papers_json", self._db.backend))
             params.append(bcs_paper)
         if min_score is not None:
             clauses.append("COALESCE(g.total_score, 0) >= ?")
@@ -678,10 +809,7 @@ class EditorialStore:
         rows = self._db.execute(
             f"""
             SELECT COUNT(*) OVER() AS total_cnt,
-                   a.id, a.source_id, a.source_name, a.scope, a.language, a.url,
-                   a.title, a.author, a.published_at, a.fetched_at, a.word_count,
-                   a.reading_time_min, a.summary, a.themes_json, a.is_manual,
-                   a.is_read, a.is_bookmarked,
+                   {_ARTICLE_SUMMARY_COLS},
                    COALESCE(n.annotation_count, 0) AS annotation_count,
                    {_GRADE_SELECT_COLS}
             FROM editorial_articles a
@@ -716,34 +844,24 @@ class EditorialStore:
 
         return (total, [_row_to_summary(row) for row in rows])
 
+    def _fetch_pg_detail(
+        self, sql: str, params: Sequence[Any]
+    ) -> EditorialArticleDetail | None:
+        row = self._db.execute(sql, params).fetchone()
+        return _detail_from_pg_row(row)
+
     def get_article(self, article_id: str) -> EditorialArticleDetail | None:
         """Return a single editorial article with paragraphs, grade, and inline annotations."""
         if self._db.backend == "postgres":
-            row = self._db.execute(
-                f"""
-                SELECT a.id, a.source_id, a.source_name, a.scope, a.language, a.url,
-                       a.title, a.author, a.published_at, a.fetched_at, a.word_count,
-                       a.reading_time_min, a.summary, a.paragraphs_json, a.themes_json,
-                       a.is_manual, a.is_read, a.is_bookmarked,
-                       {_GRADE_SELECT_COLS},
-                       {_PG_ANNOTATIONS_SUBQUERY}
-                FROM editorial_articles a
-                LEFT JOIN editorial_grades g ON g.article_id = a.id
-                WHERE a.id = ?
-                """,
+            return self._fetch_pg_detail(
+                _pg_article_detail_sql(where_clause="a.id = ?"),
                 (article_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            return _row_to_detail(row, _parse_annotations_json(row["annotations_json"]))
+            )
 
         with self._db.transaction() as tx:
             row = tx.execute(
                 f"""
-                SELECT a.id, a.source_id, a.source_name, a.scope, a.language, a.url,
-                       a.title, a.author, a.published_at, a.fetched_at, a.word_count,
-                       a.reading_time_min, a.summary, a.paragraphs_json, a.themes_json,
-                       a.is_manual, a.is_read, a.is_bookmarked,
+                SELECT {_ARTICLE_DETAIL_COLS},
                        {_GRADE_SELECT_COLS}
                 FROM editorial_articles a
                 LEFT JOIN editorial_grades g ON g.article_id = a.id
@@ -770,23 +888,10 @@ class EditorialStore:
     def get_article_by_url(self, url: str) -> EditorialArticleDetail | None:
         """Return an editorial detail record by canonical URL."""
         if self._db.backend == "postgres":
-            row = self._db.execute(
-                f"""
-                SELECT a.id, a.source_id, a.source_name, a.scope, a.language, a.url,
-                       a.title, a.author, a.published_at, a.fetched_at, a.word_count,
-                       a.reading_time_min, a.summary, a.paragraphs_json, a.themes_json,
-                       a.is_manual, a.is_read, a.is_bookmarked,
-                       {_GRADE_SELECT_COLS},
-                       {_PG_ANNOTATIONS_SUBQUERY}
-                FROM editorial_articles a
-                LEFT JOIN editorial_grades g ON g.article_id = a.id
-                WHERE a.url = ?
-                """,
+            return self._fetch_pg_detail(
+                _pg_article_detail_sql(where_clause="a.url = ?"),
                 (url,),
-            ).fetchone()
-            if row is None:
-                return None
-            return _row_to_detail(row, _parse_annotations_json(row["annotations_json"]))
+            )
 
         row = self._db.execute(
             "SELECT id FROM editorial_articles WHERE url = ?",
@@ -844,7 +949,8 @@ class EditorialStore:
 
         # Fast 1-RTT CTE path on Postgres when body paragraphs are untouched.
         if self._db.backend == "postgres" and updates and paragraphs is None:
-            row = self._db.execute(
+            detail_select = _pg_article_detail_sql(from_table="updated")
+            return self._fetch_pg_detail(
                 f"""
                 WITH updated AS (
                     UPDATE editorial_articles
@@ -852,20 +958,10 @@ class EditorialStore:
                     WHERE id = ?
                     RETURNING *
                 )
-                SELECT a.id, a.source_id, a.source_name, a.scope, a.language, a.url,
-                       a.title, a.author, a.published_at, a.fetched_at, a.word_count,
-                       a.reading_time_min, a.summary, a.paragraphs_json, a.themes_json,
-                       a.is_manual, a.is_read, a.is_bookmarked,
-                       {_GRADE_SELECT_COLS},
-                       {_PG_ANNOTATIONS_SUBQUERY}
-                FROM updated a
-                LEFT JOIN editorial_grades g ON g.article_id = a.id
+                {detail_select}
                 """,
                 [*params, article_id],
-            ).fetchone()
-            if row is None:
-                return None
-            return _row_to_detail(row, _parse_annotations_json(row["annotations_json"]))
+            )
 
         if not updates and paragraphs is None:
             return self.get_article(article_id)
@@ -1304,10 +1400,7 @@ class EditorialStore:
         )
         rows = self._db.execute(
             f"""
-            SELECT a.id, a.source_id, a.source_name, a.scope, a.language, a.url,
-                   a.title, a.author, a.published_at, a.fetched_at, a.word_count,
-                   a.reading_time_min, a.summary, a.paragraphs_json, a.themes_json,
-                   a.is_manual, a.is_read, a.is_bookmarked,
+            SELECT {_ARTICLE_DETAIL_COLS},
                    {_GRADE_SELECT_COLS}
             FROM editorial_articles a
             LEFT JOIN editorial_grades g ON g.article_id = a.id
@@ -1362,21 +1455,11 @@ class EditorialStore:
             return (0, 0)
         return (int(row["llm_cnt"] or 0), int(row["total_cnt"] or 0))
 
-    def get_active_model_cooldowns(self, now_utc: datetime | None = None) -> set[str]:
-        """Return model names whose grading cooldown has not yet expired."""
-        ref_iso = _to_iso_utc(now_utc or datetime.now(UTC))
-        rows = self._db.execute(
-            "SELECT model FROM editorial_model_cooldowns WHERE cooldown_until > ?",
-            (ref_iso,),
-        ).fetchall()
-        return {str(row["model"]) for row in rows}
-
     def set_model_cooldown(
         self,
         model: str,
         cooldown_until: datetime,
         reason: str,
-        *,
         now_utc: datetime | None = None,
     ) -> None:
         """Record a temporary cooldown for a rate-limited or unavailable model."""
@@ -1384,7 +1467,7 @@ class EditorialStore:
         until_iso = _to_iso_utc(cooldown_until)
         self._db.execute(
             """
-            INSERT INTO editorial_model_cooldowns (model, cooldown_until, reason, updated_at)
+            INSERT INTO model_cooldowns (model, cooldown_until, reason, updated_at)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(model) DO UPDATE SET
                 cooldown_until = EXCLUDED.cooldown_until,
@@ -1393,3 +1476,44 @@ class EditorialStore:
             """,
             (model, until_iso, reason, now_iso),
         )
+
+    def is_model_in_cooldown(self, model: str, now_utc: datetime | None = None) -> bool:
+        """Return True if model currently has an active cooldown past now_utc."""
+        now_iso = _to_iso_utc(now_utc or datetime.now(UTC))
+        row = self._db.execute(
+            "SELECT cooldown_until FROM model_cooldowns WHERE model = ?",
+            (model,),
+        ).fetchone()
+        if row is None:
+            return False
+        return str(row["cooldown_until"]) > now_iso
+
+    def get_active_cooldowns(
+        self, now_utc: datetime | None = None
+    ) -> dict[str, tuple[datetime, str]]:
+        """Return active model cooldowns mapping model -> (cooldown_until, reason)."""
+        now_iso = _to_iso_utc(now_utc or datetime.now(UTC))
+        rows = self._db.execute(
+            """
+            SELECT model, cooldown_until, reason FROM model_cooldowns
+            WHERE cooldown_until > ?
+            """,
+            (now_iso,),
+        ).fetchall()
+        return {
+            str(row["model"]): (_from_iso_utc(str(row["cooldown_until"])), str(row["reason"]))
+            for row in rows
+        }
+
+    def clear_expired_cooldowns(self, now_utc: datetime | None = None) -> int:
+        """Delete expired cooldown records and return count removed."""
+        now_iso = _to_iso_utc(now_utc or datetime.now(UTC))
+        cur = self._db.execute(
+            "DELETE FROM model_cooldowns WHERE cooldown_until <= ?",
+            (now_iso,),
+        )
+        return cur.rowcount
+
+    def get_active_model_cooldowns(self, now_utc: datetime | None = None) -> set[str]:
+        """Compatibility wrapper returning model names whose cooldown has not yet expired."""
+        return set(self.get_active_cooldowns(now_utc=now_utc))

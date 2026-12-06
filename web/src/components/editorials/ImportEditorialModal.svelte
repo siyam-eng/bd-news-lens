@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { createManualEditorial, importEditorialUrl } from "../../lib/editorialApi";
+  import { getEditorialSession } from "../../lib/editorialSession";
   import type {
     BcsThemeMeta,
     EditorialArticleDetail,
@@ -46,7 +46,11 @@
   let saving = $state(false);
   let errorMsg: string | null = $state(null);
 
+  let modalSessionSeq = 0;
+  let prevOpen = false;
+
   function resetState() {
+    modalSessionSeq += 1;
     activeTab = "paste";
     pasteTitle = "";
     pasteSourceName = "";
@@ -71,6 +75,14 @@
   }
 
   $effect(() => {
+    if (open !== prevOpen) {
+      prevOpen = open;
+      if (!open) {
+        modalSessionSeq += 1;
+        fetchingPreview = false;
+        saving = false;
+      }
+    }
     if (!dialogEl) return;
     if (open && !dialogEl.open) {
       resetState();
@@ -124,6 +136,9 @@
   });
 
   function handleDialogClose() {
+    modalSessionSeq += 1;
+    fetchingPreview = false;
+    saving = false;
     if (open) {
       onClose();
     }
@@ -147,7 +162,7 @@
 
   async function handlePasteSubmit(e: SubmitEvent) {
     e.preventDefault();
-    if (saving) return;
+    if (!open || saving) return;
 
     const title = pasteTitle.trim();
     const sourceName = pasteSourceName.trim();
@@ -157,10 +172,11 @@
       return;
     }
 
+    const seq = modalSessionSeq;
     saving = true;
     errorMsg = null;
     try {
-      const saved = await createManualEditorial({
+      const saved = await getEditorialSession().createManualEditorial({
         title,
         source_name: sourceName,
         scope: pasteScope,
@@ -169,18 +185,22 @@
         body_text: bodyText,
         themes: pasteThemes,
       });
+      if (seq !== modalSessionSeq || !open) return;
       onSaved(saved);
       if (open) onClose();
     } catch (err) {
+      if (seq !== modalSessionSeq || !open) return;
       errorMsg = err instanceof Error ? err.message : "Failed to save editorial";
     } finally {
-      saving = false;
+      if (seq === modalSessionSeq) {
+        saving = false;
+      }
     }
   }
 
   async function handleFetchPreview(e: SubmitEvent) {
     e.preventDefault();
-    if (fetchingPreview || saving) return;
+    if (!open || fetchingPreview || saving) return;
 
     const targetUrl = urlInput.trim();
     if (!targetUrl) {
@@ -188,10 +208,12 @@
       return;
     }
 
+    const seq = modalSessionSeq;
     fetchingPreview = true;
     errorMsg = null;
     try {
-      const result = await importEditorialUrl({ url: targetUrl, save: false });
+      const result = await getEditorialSession().importEditorialUrl({ url: targetUrl, save: false });
+      if (seq !== modalSessionSeq || !open) return;
       preview = result;
       previewTitle = result.title;
       previewSourceName = result.source_name;
@@ -200,15 +222,18 @@
       previewThemes = [...result.themes];
       previewBody = result.paragraphs.join("\n\n");
     } catch (err) {
+      if (seq !== modalSessionSeq || !open) return;
       errorMsg = err instanceof Error ? err.message : "Failed to extract editorial from URL";
     } finally {
-      fetchingPreview = false;
+      if (seq === modalSessionSeq) {
+        fetchingPreview = false;
+      }
     }
   }
 
   async function handleSavePreview(e: SubmitEvent) {
     e.preventDefault();
-    if (!preview || saving) return;
+    if (!open || !preview || saving) return;
 
     const title = previewTitle.trim();
     const sourceName = previewSourceName.trim();
@@ -218,6 +243,7 @@
       return;
     }
 
+    const seq = modalSessionSeq;
     saving = true;
     errorMsg = null;
     try {
@@ -227,8 +253,9 @@
         (previewAuthor.trim() || null) !== (preview.author?.trim() || null) ||
         bodyText !== origBody;
 
+      const session = getEditorialSession();
       const saved = bodyOrMetaEdited
-        ? await createManualEditorial({
+        ? await session.createManualEditorial({
             title,
             source_name: sourceName,
             scope: previewScope,
@@ -239,7 +266,7 @@
             body_text: bodyText,
             themes: previewThemes,
           })
-        : await importEditorialUrl({
+        : await session.importEditorialUrl({
             url: preview.url,
             scope: previewScope,
             source_name: sourceName,
@@ -247,12 +274,16 @@
             save: true,
           });
 
+      if (seq !== modalSessionSeq || !open) return;
       onSaved(saved);
       if (open) onClose();
     } catch (err) {
+      if (seq !== modalSessionSeq || !open) return;
       errorMsg = err instanceof Error ? err.message : "Failed to save imported editorial";
     } finally {
-      saving = false;
+      if (seq === modalSessionSeq) {
+        saving = false;
+      }
     }
   }
 </script>
