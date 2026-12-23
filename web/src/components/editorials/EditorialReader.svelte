@@ -4,14 +4,17 @@
   import {
     applyLinePrefixEdit,
     applyWrapFormatEdit,
+    findParagraphBounds,
     findSentenceBounds,
     findWordBounds,
     normalizeEditorialParagraph,
     parseMarkdownBlock,
     resolveParagraphOffset,
+    resolveSelectionInArticle,
     segmentFormattedParagraph,
     splitIntoEditorialParagraphs,
     type FormattedParagraphSegment,
+    type ResolvedArticleSelection,
     type TextEditResult,
   } from "../../lib/editorialText";
   import { getEditorialSession } from "../../lib/editorialSession";
@@ -57,11 +60,16 @@
     endOffset: number;
     quoteText: string;
     caretOffset: number;
-    mode: "word" | "sentence" | "range";
+    mode: "word" | "sentence" | "paragraph" | "range";
     canToggleWordSentence: boolean;
     initialNoteType: NoteType;
     anchorRect: AnchorRect | null;
+    infoNotice?: string | null;
   }
+
+  const SINGLE_CLICK_DELAY_MS = 240;
+  const SLOW_DBLCLICK_GRACE_MS = 650;
+  const SELECTION_DEBOUNCE_MS = 120;
 
   const HINT_STORAGE_KEY = "bdnews-reader-hint-dismissed";
   const FONT_STORAGE_KEY = "bdnews-reader-font";
@@ -125,18 +133,30 @@
   let pulsingAnnotationId: string | null = $state(null);
 
   let draft: PendingDraft | null = $state(null);
+  let pendingSelection: ResolvedArticleSelection | null = $state(null);
+  let mobileNotesOpen = $state(false);
   let popoverError: string | null = $state(null);
 
   let readerCanvasEl: HTMLElement | undefined = $state();
+  let articleBodyEl: HTMLElement | undefined = $state();
+  let sidebarColumnEl: HTMLElement | undefined = $state();
   let pulseTimer: ReturnType<typeof setTimeout> | null = null;
   let selectionTimer: ReturnType<typeof setTimeout> | null = null;
+  let singleClickTimer: ReturnType<typeof setTimeout> | null = null;
+  let selectionChangeTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let justHandledSelection = false;
+  let lastPointerType = "";
+  let hadSelectionOnPointerDown = false;
+  let plainClickDraftOpenedAt = 0;
   let destroyed = false;
   let loadSeq = 0;
   let scrollRestoredForId: string | null = null;
 
   let themeMap = $derived(new Map(themes.map((t) => [t.id, t])));
+  let plainParagraphs = $derived(
+    article ? article.paragraphs.map((p) => parseMarkdownBlock(p).plainText) : []
+  );
 
   let annotationsByParagraph = $derived.by(() => {
     const grouped = new Map<number, EditorialAnnotation[]>();
@@ -160,6 +180,43 @@
     if (selectionTimer !== null) {
       clearTimeout(selectionTimer);
       selectionTimer = null;
+    }
+  }
+
+  function cancelPendingSingleClick() {
+    if (singleClickTimer !== null) {
+      clearTimeout(singleClickTimer);
+      singleClickTimer = null;
+    }
+  }
+
+  function clearSelectionChangeTimer() {
+    if (selectionChangeTimer !== null) {
+      clearTimeout(selectionChangeTimer);
+      selectionChangeTimer = null;
+    }
+  }
+
+  function isCoarsePointer(): boolean {
+    return (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(pointer: coarse)").matches
+    );
+  }
+
+  function isTouchInteraction(): boolean {
+    return lastPointerType === "touch" || isCoarsePointer();
+  }
+
+  function dismissRecentPlainClickDraft() {
+    if (
+      draft?.mode === "word" &&
+      plainClickDraftOpenedAt > 0 &&
+      Date.now() - plainClickDraftOpenedAt < SLOW_DBLCLICK_GRACE_MS
+    ) {
+      draft = null;
+      plainClickDraftOpenedAt = 0;
     }
   }
 
@@ -222,6 +279,11 @@
     error = null;
     actionError = null;
     draft = null;
+    pendingSelection = null;
+    mobileNotesOpen = false;
+    plainClickDraftOpenedAt = 0;
+    cancelPendingSingleClick();
+    clearSelectionChangeTimer();
     confirmingDeleteArticle = false;
     editingThemes = false;
     editingMarkdown = false;
@@ -345,12 +407,43 @@
         e.returnValue = "";
       }
     };
+    const onSelectionChange = () => {
+      if (destroyed || !article || editingMarkdown || draft !== null || !articleBodyEl) {
+        return;
+      }
+      if (!isTouchInteraction()) return;
+      const resolved = resolveSelectionInArticle(
+        articleBodyEl,
+        typeof window !== "undefined" ? window.getSelection() : null,
+        plainParagraphs
+      );
+      clearSelectionChangeTimer();
+      if (!resolved) {
+        pendingSelection = null;
+        return;
+      }
+      selectionChangeTimer = setTimeout(() => {
+        selectionChangeTimer = null;
+        if (destroyed || !article || editingMarkdown || draft !== null) return;
+        pendingSelection = resolved;
+      }, SELECTION_DEBOUNCE_MS);
+    };
+    const onWindowKeydown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && mobileNotesOpen) {
+        e.preventDefault();
+        mobileNotesOpen = false;
+      }
+    };
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("keydown", onWindowKeydown);
+    document.addEventListener("selectionchange", onSelectionChange);
     return () => {
       unsubscribe();
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("keydown", onWindowKeydown);
+      document.removeEventListener("selectionchange", onSelectionChange);
     };
   });
 
@@ -358,6 +451,8 @@
     destroyed = true;
     clearPulseTimer();
     clearSelectionTimer();
+    cancelPendingSingleClick();
+    clearSelectionChangeTimer();
     if (scrollSaveTimer !== null) clearTimeout(scrollSaveTimer);
   });
 
@@ -513,7 +608,7 @@
     paraText: string,
     caretOffset: number,
     mode: "word" | "sentence",
-    e: MouseEvent
+    anchorRect: AnchorRect | null
   ) {
     if (!article) return;
     const bounds =
@@ -521,13 +616,6 @@
         ? findSentenceBounds(paraText, caretOffset, article.language)
         : findWordBounds(paraText, caretOffset, article.language);
     if (!bounds) return;
-
-    const anchorRect = toAnchorRect(
-      e.clientX || e.clientY
-        ? new DOMRect(e.clientX, e.clientY, 1, 18)
-        : undefined,
-      pEl
-    );
 
     popoverError = null;
     draft = {
@@ -539,34 +627,46 @@
       mode,
       canToggleWordSentence: true,
       initialNoteType: mode === "word" ? "vocabulary" : "argument_quote",
-      anchorRect,
+      anchorRect: anchorRect ?? toAnchorRect(undefined, pEl),
+      infoNotice: null,
     };
   }
 
-  function handleParagraphMouseUp(e: MouseEvent, paragraphIndex: number, paraText: string) {
-    if (e.detail >= 2) return;
-    const sel = typeof window !== "undefined" ? window.getSelection() : null;
-    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
-    if (!sel.toString().trim()) return;
+  function handleBodyPointerDown(e: PointerEvent) {
+    lastPointerType = e.pointerType || "";
+    hadSelectionOnPointerDown = hasNonCollapsedSelection() || pendingSelection !== null;
+  }
 
-    const pEl = e.currentTarget as HTMLElement;
-    const range = sel.getRangeAt(0);
-    if (!pEl.contains(range.startContainer) || !pEl.contains(range.endContainer)) {
+  function handleBodyMouseDown(e: MouseEvent) {
+    if (e.detail >= 2) {
+      cancelPendingSingleClick();
+      dismissRecentPlainClickDraft();
       return;
     }
+    if (e.shiftKey) {
+      e.preventDefault();
+    }
+  }
 
-    const rawStart = resolveParagraphOffset(pEl, range.startContainer, range.startOffset);
-    const rawEnd = resolveParagraphOffset(pEl, range.endContainer, range.endOffset);
-    if (rawStart === null || rawEnd === null || rawStart === rawEnd) return;
+  function handleBodyDoubleClick() {
+    cancelPendingSingleClick();
+    dismissRecentPlainClickDraft();
+  }
 
-    const lo = Math.min(rawStart, rawEnd);
-    const hi = Math.max(rawStart, rawEnd);
-    const slice = paraText.slice(lo, hi);
-    const leading = slice.length - slice.trimStart().length;
-    const trailing = slice.length - slice.trimEnd().length;
-    const startOffset = lo + leading;
-    const endOffset = hi - trailing;
-    if (endOffset <= startOffset) return;
+  function handleBodyMouseUp(e: MouseEvent) {
+    if (e.detail >= 2 || e.ctrlKey || e.metaKey || e.shiftKey || !articleBodyEl) return;
+    if (lastPointerType === "touch") return;
+
+    const resolved = resolveSelectionInArticle(
+      articleBodyEl,
+      typeof window !== "undefined" ? window.getSelection() : null,
+      plainParagraphs
+    );
+    if (!resolved) return;
+
+    cancelPendingSingleClick();
+    pendingSelection = null;
+    plainClickDraftOpenedAt = 0;
 
     justHandledSelection = true;
     clearSelectionTimer();
@@ -576,15 +676,18 @@
 
     popoverError = null;
     draft = {
-      paragraphIndex,
-      startOffset,
-      endOffset,
-      quoteText: paraText.slice(startOffset, endOffset),
-      caretOffset: startOffset,
+      paragraphIndex: resolved.paragraphIndex,
+      startOffset: resolved.startOffset,
+      endOffset: resolved.endOffset,
+      quoteText: resolved.quoteText,
+      caretOffset: resolved.startOffset,
       mode: "range",
       canToggleWordSentence: false,
       initialNoteType: "argument_quote",
-      anchorRect: toAnchorRect(range.getBoundingClientRect?.(), pEl),
+      anchorRect: resolved.anchorRect,
+      infoNotice: resolved.clampedMultiParagraph
+        ? `Highlights anchor to one paragraph — showing ¶${resolved.paragraphIndex + 1}.`
+        : null,
     };
   }
 
@@ -593,34 +696,74 @@
       justHandledSelection = false;
       return;
     }
-    if (e.detail < 2 && !e.shiftKey && hasNonCollapsedSelection()) {
+    if (e.detail >= 2) {
+      cancelPendingSingleClick();
+      dismissRecentPlainClickDraft();
       return;
     }
+
+    const isSentenceShortcut = e.ctrlKey || e.metaKey || e.shiftKey;
+    if (!isSentenceShortcut && (hadSelectionOnPointerDown || hasNonCollapsedSelection())) {
+      hadSelectionOnPointerDown = false;
+      return;
+    }
+    hadSelectionOnPointerDown = false;
 
     const targetEl = e.target as HTMLElement | null;
     const markEl = targetEl?.closest?.("mark[data-annotation-id]");
-    if (markEl && !e.shiftKey && e.detail < 2) {
+    if (markEl && !isSentenceShortcut) {
       return;
     }
 
     const pEl = e.currentTarget as HTMLElement;
     const caretOffset = resolveCaretOffset(pEl, e);
-    const mode: "word" | "sentence" = e.shiftKey || e.detail >= 2 ? "sentence" : "word";
-    openWordOrSentencePopover(pEl, paragraphIndex, paraText, caretOffset, mode, e);
-  }
+    const anchorRect = toAnchorRect(
+      e.clientX || e.clientY ? new DOMRect(e.clientX, e.clientY, 1, 18) : undefined,
+      pEl
+    );
 
-  function handleParagraphDoubleClick(e: MouseEvent, paragraphIndex: number, paraText: string) {
-    const pEl = e.currentTarget as HTMLElement;
-    const caretOffset = resolveCaretOffset(pEl, e);
-    openWordOrSentencePopover(pEl, paragraphIndex, paraText, caretOffset, "sentence", e);
+    if (isSentenceShortcut) {
+      e.preventDefault();
+      cancelPendingSingleClick();
+      pendingSelection = null;
+      plainClickDraftOpenedAt = 0;
+      openWordOrSentencePopover(pEl, paragraphIndex, paraText, caretOffset, "sentence", anchorRect);
+      return;
+    }
+
+    pendingSelection = null;
+    if (lastPointerType === "touch") {
+      plainClickDraftOpenedAt = 0;
+      openWordOrSentencePopover(pEl, paragraphIndex, paraText, caretOffset, "word", anchorRect);
+      return;
+    }
+
+    cancelPendingSingleClick();
+    singleClickTimer = setTimeout(() => {
+      singleClickTimer = null;
+      if (destroyed || !article || editingMarkdown || hasNonCollapsedSelection()) return;
+      openWordOrSentencePopover(pEl, paragraphIndex, paraText, caretOffset, "word", anchorRect);
+      plainClickDraftOpenedAt = Date.now();
+    }, SINGLE_CLICK_DELAY_MS);
   }
 
   function handleMarkClick(e: MouseEvent, ann: EditorialAnnotation) {
     if (hasNonCollapsedSelection()) return;
-    if (e.shiftKey || e.detail >= 2) return;
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.detail >= 2) return;
+    cancelPendingSingleClick();
     e.stopPropagation();
     draft = null;
+    pendingSelection = null;
+    plainClickDraftOpenedAt = 0;
     activeAnnotationId = ann.id;
+    if (typeof window !== "undefined" && window.innerWidth <= 960) {
+      mobileNotesOpen = true;
+      void tick().then(() => {
+        sidebarColumnEl?.querySelector(".note-card.active")?.scrollIntoView?.({
+          block: "nearest",
+        });
+      });
+    }
   }
 
   function handleMarkKeydown(e: KeyboardEvent, ann: EditorialAnnotation) {
@@ -639,6 +782,11 @@
     editorTab = "write";
     editingMarkdown = true;
     draft = null;
+    pendingSelection = null;
+    mobileNotesOpen = false;
+    plainClickDraftOpenedAt = 0;
+    cancelPendingSingleClick();
+    clearSelectionChangeTimer();
     actionError = null;
   }
 
@@ -731,13 +879,15 @@
       });
   }
 
-  function handleSwitchScope(nextScope: "word" | "sentence") {
+  function handleSwitchScope(nextScope: "word" | "sentence" | "paragraph") {
     if (!draft || !article) return;
     const paraText = parseMarkdownBlock(article.paragraphs[draft.paragraphIndex] ?? "").plainText;
     const bounds =
-      nextScope === "sentence"
-        ? findSentenceBounds(paraText, draft.caretOffset, article.language)
-        : findWordBounds(paraText, draft.caretOffset, article.language);
+      nextScope === "paragraph"
+        ? findParagraphBounds(paraText)
+        : nextScope === "sentence"
+          ? findSentenceBounds(paraText, draft.caretOffset, article.language)
+          : findWordBounds(paraText, draft.caretOffset, article.language);
     if (!bounds) return;
 
     draft = {
@@ -748,6 +898,76 @@
       quoteText: bounds.text,
       initialNoteType: nextScope === "word" ? "vocabulary" : "argument_quote",
     };
+  }
+
+  function openPendingSelectionComposer() {
+    if (!pendingSelection) return;
+    const sel = pendingSelection;
+    pendingSelection = null;
+    plainClickDraftOpenedAt = 0;
+    popoverError = null;
+    draft = {
+      paragraphIndex: sel.paragraphIndex,
+      startOffset: sel.startOffset,
+      endOffset: sel.endOffset,
+      quoteText: sel.quoteText,
+      caretOffset: sel.startOffset,
+      mode: "range",
+      canToggleWordSentence: false,
+      initialNoteType: "argument_quote",
+      anchorRect: sel.anchorRect,
+      infoNotice: sel.clampedMultiParagraph
+        ? `Highlights anchor to one paragraph — showing ¶${sel.paragraphIndex + 1}.`
+        : null,
+    };
+  }
+
+  function quickHighlightPendingSelection() {
+    if (!article || !pendingSelection) return;
+    const targetArticleId = article.id;
+    const sel = pendingSelection;
+    const handle = session.createAnnotation({
+      article_id: targetArticleId,
+      paragraph_index: sel.paragraphIndex,
+      start_offset: sel.startOffset,
+      end_offset: sel.endOffset,
+      quote_text: sel.quoteText,
+      note_type: "argument_quote",
+      theme_id: article.themes[0] ?? null,
+      note_body: "",
+    });
+
+    activeAnnotationId = handle.tempId;
+    popoverError = null;
+    actionError = null;
+    pendingSelection = null;
+    window.getSelection()?.removeAllRanges?.();
+
+    void handle.promise.then((res) => {
+      if (destroyed) return;
+      if (res.ok && res.data && !res.cancelled) {
+        if (articleId === targetArticleId && activeAnnotationId === handle.tempId) {
+          activeAnnotationId = res.data.id;
+        }
+      } else if (!res.ok) {
+        if (articleId === targetArticleId && activeAnnotationId === handle.tempId) {
+          activeAnnotationId = null;
+        }
+        if (articleId === targetArticleId) {
+          actionError = res.error ?? "Could not save highlight";
+        }
+      }
+    });
+  }
+
+  function dismissPendingSelection() {
+    pendingSelection = null;
+    window.getSelection()?.removeAllRanges?.();
+  }
+
+  function countWords(text: string): number {
+    const trimmed = text.trim();
+    return trimmed ? trimmed.split(/\s+/).length : 0;
   }
 
   function handleSavePopover(payload: {
@@ -1017,9 +1237,13 @@
 
     {#if !hintDismissed}
       <div class="hint-bar">
-        <span>
-          Click any word to save vocabulary, Shift+click (or double-click) a sentence, or
-          drag-select any passage to annotate.
+        <span class="hint-desktop">
+          Click a word for vocabulary, Ctrl+click (or ⌘/Shift+click) a sentence, or drag-select any
+          passage. Double-click stays free for dictionary extensions.
+        </span>
+        <span class="hint-mobile">
+          Tap any word to annotate (switch Word, Sentence, or Paragraph), or select text and tap
+          Add Note.
         </span>
         <button
           type="button"
@@ -1239,7 +1463,16 @@
             </div>
           </form>
         {:else}
-          <div class="article-body" class:sans-body={readerFont === "sans"}>
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            bind:this={articleBodyEl}
+            class="article-body"
+            class:sans-body={readerFont === "sans"}
+            onpointerdown={handleBodyPointerDown}
+            onmousedown={handleBodyMouseDown}
+            onmouseup={handleBodyMouseUp}
+            ondblclick={handleBodyDoubleClick}
+          >
             {#each article.paragraphs as para, pIdx (pIdx)}
               {@const pAnns = annotationsByParagraph.get(pIdx) ?? []}
               {@const parsed = segmentFormattedParagraph(para, pAnns)}
@@ -1249,9 +1482,7 @@
                 <h2
                   class="reader-block md-h1"
                   data-paragraph-index={pIdx}
-                  onmouseup={(e) => handleParagraphMouseUp(e, pIdx, parsed.plainText)}
                   onclick={(e) => handleParagraphClick(e, pIdx, parsed.plainText)}
-                  ondblclick={(e) => handleParagraphDoubleClick(e, pIdx, parsed.plainText)}
                 >{@render renderSegments(parsed.segments)}</h2>
               {:else if parsed.blockType === "h2"}
                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1259,9 +1490,7 @@
                 <h3
                   class="reader-block md-h2"
                   data-paragraph-index={pIdx}
-                  onmouseup={(e) => handleParagraphMouseUp(e, pIdx, parsed.plainText)}
                   onclick={(e) => handleParagraphClick(e, pIdx, parsed.plainText)}
-                  ondblclick={(e) => handleParagraphDoubleClick(e, pIdx, parsed.plainText)}
                 >{@render renderSegments(parsed.segments)}</h3>
               {:else if parsed.blockType === "h3"}
                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1269,9 +1498,7 @@
                 <h4
                   class="reader-block md-h3"
                   data-paragraph-index={pIdx}
-                  onmouseup={(e) => handleParagraphMouseUp(e, pIdx, parsed.plainText)}
                   onclick={(e) => handleParagraphClick(e, pIdx, parsed.plainText)}
-                  ondblclick={(e) => handleParagraphDoubleClick(e, pIdx, parsed.plainText)}
                 >{@render renderSegments(parsed.segments)}</h4>
               {:else if parsed.blockType === "quote"}
                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1279,9 +1506,7 @@
                 <blockquote
                   class="reader-block md-quote"
                   data-paragraph-index={pIdx}
-                  onmouseup={(e) => handleParagraphMouseUp(e, pIdx, parsed.plainText)}
                   onclick={(e) => handleParagraphClick(e, pIdx, parsed.plainText)}
-                  ondblclick={(e) => handleParagraphDoubleClick(e, pIdx, parsed.plainText)}
                 >{@render renderSegments(parsed.segments)}</blockquote>
               {:else if parsed.blockType === "bullet"}
                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1289,9 +1514,7 @@
                 <p
                   class="reader-block md-bullet"
                   data-paragraph-index={pIdx}
-                  onmouseup={(e) => handleParagraphMouseUp(e, pIdx, parsed.plainText)}
                   onclick={(e) => handleParagraphClick(e, pIdx, parsed.plainText)}
-                  ondblclick={(e) => handleParagraphDoubleClick(e, pIdx, parsed.plainText)}
                 >{@render renderSegments(parsed.segments)}</p>
               {:else}
                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1299,9 +1522,7 @@
                 <p
                   class="reader-block reader-para"
                   data-paragraph-index={pIdx}
-                  onmouseup={(e) => handleParagraphMouseUp(e, pIdx, parsed.plainText)}
                   onclick={(e) => handleParagraphClick(e, pIdx, parsed.plainText)}
-                  ondblclick={(e) => handleParagraphDoubleClick(e, pIdx, parsed.plainText)}
                 >{@render renderSegments(parsed.segments)}</p>
               {/if}
             {/each}
@@ -1330,7 +1551,30 @@
         {/if}
       </article>
 
-      <div class="sidebar-column">
+      {#if mobileNotesOpen}
+        <div
+          class="mobile-sheet-backdrop"
+          aria-hidden="true"
+          onclick={() => (mobileNotesOpen = false)}
+        ></div>
+      {/if}
+
+      <div
+        bind:this={sidebarColumnEl}
+        class="sidebar-column"
+        class:mobile-sheet-open={mobileNotesOpen}
+      >
+        <div class="mobile-sheet-header">
+          <span class="mobile-sheet-title">Notes & Highlights</span>
+          <button
+            type="button"
+            class="mobile-sheet-close"
+            aria-label="Close notes drawer"
+            onclick={() => (mobileNotesOpen = false)}
+          >
+            Close
+          </button>
+        </div>
         {#if !isAuthenticated}
           <div class="visitor-notes-prompt">
             <span>Notes are saved locally in this browser.</span>
@@ -1344,6 +1588,7 @@
           {themes}
           {activeAnnotationId}
           onSelectAnnotation={(id) => {
+            mobileNotesOpen = false;
             void focusAndScrollToAnnotation(id);
           }}
           onUpdateAnnotation={handleUpdateAnnotation}
@@ -1351,6 +1596,59 @@
         />
       </div>
     </div>
+
+    {#if pendingSelection && !draft && !editingMarkdown}
+      {@const wordCount = countWords(pendingSelection.quoteText)}
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="selection-action-bar"
+        role="region"
+        aria-label="Selection actions"
+        onmousedown={(e) => e.preventDefault()}
+      >
+        <div class="selection-bar-meta">
+          <span class="selection-bar-count">
+            {wordCount} {wordCount === 1 ? "word" : "words"}{#if pendingSelection.clampedMultiParagraph} · ¶{pendingSelection.paragraphIndex + 1}{/if}
+          </span>
+          <span class="selection-bar-preview">{pendingSelection.quoteText}</span>
+        </div>
+        <div class="selection-bar-actions">
+          <button
+            type="button"
+            class="sel-btn secondary"
+            onclick={quickHighlightPendingSelection}
+          >
+            Highlight
+          </button>
+          <button
+            type="button"
+            class="sel-btn primary"
+            onclick={openPendingSelectionComposer}
+          >
+            Add Note
+          </button>
+          <button
+            type="button"
+            class="sel-btn dismiss"
+            aria-label="Dismiss selection actions"
+            onclick={dismissPendingSelection}
+          >
+            ×
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    {#if !editingMarkdown && !draft && !pendingSelection && !mobileNotesOpen}
+      <button
+        type="button"
+        class="mobile-notes-fab"
+        aria-label="Open notes and highlights"
+        onclick={() => (mobileNotesOpen = true)}
+      >
+        Notes ({article.annotations.length})
+      </button>
+    {/if}
 
     <AnnotationPopover
       open={draft !== null}
@@ -1362,11 +1660,13 @@
       initialThemeId={article.themes[0] ?? null}
       {themes}
       error={popoverError}
+      infoNotice={draft?.infoNotice ?? null}
       onSwitchScope={handleSwitchScope}
       onSave={handleSavePopover}
       onClose={() => {
         draft = null;
         popoverError = null;
+        plainClickDraftOpenedAt = 0;
       }}
     />
   {/if}
@@ -1533,6 +1833,20 @@
     border-radius: 8px;
     background: var(--brand-soft);
     font-size: 0.84rem;
+  }
+
+  .hint-mobile {
+    display: none;
+  }
+
+  @media (pointer: coarse), (max-width: 640px) {
+    .hint-desktop {
+      display: none;
+    }
+
+    .hint-mobile {
+      display: inline;
+    }
   }
 
   .hint-dismiss {
@@ -2018,6 +2332,86 @@
     cursor: pointer;
   }
 
+  .mobile-sheet-backdrop,
+  .mobile-sheet-header,
+  .mobile-notes-fab {
+    display: none;
+  }
+
+  .selection-action-bar {
+    position: fixed;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: max(12px, env(safe-area-inset-bottom));
+    z-index: 55;
+    width: min(520px, calc(100vw - 20px));
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(15, 20, 18, 0.24);
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .selection-bar-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .selection-bar-count {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--brand);
+  }
+
+  .selection-bar-preview {
+    font-size: 0.82rem;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .selection-bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .sel-btn {
+    min-height: 38px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--surface-muted);
+    color: var(--ink);
+  }
+
+  .sel-btn.primary {
+    background: var(--brand);
+    border-color: var(--brand);
+    color: #ffffff;
+  }
+
+  .sel-btn.dismiss {
+    width: 34px;
+    padding: 0;
+    font-size: 1.05rem;
+    line-height: 1;
+  }
+
   @media (max-width: 960px) {
     .reader-grid,
     .reader-grid.editing-md {
@@ -2032,6 +2426,75 @@
       position: static;
       max-height: none;
       overflow: visible;
+    }
+
+    .mobile-notes-fab {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      position: fixed;
+      right: 16px;
+      bottom: max(16px, env(safe-area-inset-bottom));
+      z-index: 50;
+      min-height: 44px;
+      padding: 0 16px;
+      border-radius: 999px;
+      border: 1px solid var(--brand);
+      background: var(--brand);
+      color: #ffffff;
+      font-size: 0.86rem;
+      font-weight: 700;
+      box-shadow: 0 8px 24px rgba(15, 20, 18, 0.24);
+      cursor: pointer;
+    }
+
+    .mobile-sheet-backdrop {
+      display: block;
+      position: fixed;
+      inset: 0;
+      z-index: 57;
+      background: rgba(15, 20, 18, 0.4);
+    }
+
+    .sidebar-column.mobile-sheet-open {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      top: auto;
+      z-index: 58;
+      max-height: 82dvh;
+      overflow-y: auto;
+      padding: 12px 14px max(16px, env(safe-area-inset-bottom));
+      border-radius: 16px 16px 0 0;
+      background: var(--bg);
+      border-top: 1px solid var(--border);
+      box-shadow: 0 -10px 30px rgba(15, 20, 18, 0.25);
+    }
+
+    .sidebar-column.mobile-sheet-open .mobile-sheet-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .mobile-sheet-title {
+      font-family: var(--font-serif);
+      font-size: 1rem;
+      font-weight: 700;
+    }
+
+    .mobile-sheet-close {
+      min-height: 36px;
+      padding: 4px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
     }
   }
 </style>

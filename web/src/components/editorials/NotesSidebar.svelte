@@ -141,7 +141,7 @@
     <div class="empty-state">
       <p class="empty-title">No highlights or notes yet.</p>
       <p class="empty-hint">
-        Click a word for vocabulary, double-click or Shift+click a sentence, or drag-select any
+        Click or tap a word for vocabulary, Ctrl+click (or ⌘/Shift+click) a sentence, or select any
         passage to save highlights and notes.
       </p>
     </div>

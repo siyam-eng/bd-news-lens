@@ -1,4 +1,4 @@
-import type { EditorialAnnotation, EditorialLanguage } from "./editorialTypes";
+import type { AnchorRect, EditorialAnnotation, EditorialLanguage } from "./editorialTypes";
 
 export type MarkdownBlockType =
   | "h1"
@@ -1055,6 +1055,201 @@ export function findSentenceBounds(
     }
   }
   return null;
+}
+
+/**
+ * Finds trimmed full-paragraph bounds for the given plain paragraph text.
+ */
+export function findParagraphBounds(text: string): TextBounds | null {
+  return trimSegmentBounds(text, 0, text.length);
+}
+
+export interface ResolvedArticleSelection {
+  paragraphIndex: number;
+  startOffset: number;
+  endOffset: number;
+  quoteText: string;
+  anchorRect: AnchorRect | null;
+  clampedMultiParagraph: boolean;
+}
+
+interface BlockEndpoint {
+  el: HTMLElement;
+  idx: number;
+  charOffset: number;
+}
+
+function toPlainAnchorRect(
+  rect: DOMRect | undefined | null,
+  fallbackEl?: HTMLElement | null
+): AnchorRect | null {
+  const r = rect && (rect.width > 0 || rect.height > 0) ? rect : fallbackEl?.getBoundingClientRect?.();
+  if (!r) return null;
+  return {
+    left: r.left,
+    top: r.top,
+    bottom: r.bottom,
+    right: r.right,
+    width: r.width,
+    height: r.height,
+  };
+}
+
+/**
+ * Resolves a DOM Selection inside `.article-body` to a single-paragraph highlight
+ * range, including full-paragraph selections whose end endpoint lands at offset 0
+ * of the following block or at a container boundary on `.article-body`.
+ * True multi-paragraph selections are clamped to the first non-empty selected
+ * paragraph with `clampedMultiParagraph: true`.
+ */
+export function resolveSelectionInArticle(
+  articleBodyEl: HTMLElement,
+  selection: Selection | null,
+  plainParagraphs: readonly string[]
+): ResolvedArticleSelection | null {
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+    return null;
+  }
+
+  const range = selection.getRangeAt(0);
+  if (!articleBodyEl.contains(range.commonAncestorContainer)) {
+    return null;
+  }
+
+  const blocks = Array.from(articleBodyEl.querySelectorAll<HTMLElement>("[data-paragraph-index]"));
+  if (blocks.length === 0) {
+    return null;
+  }
+
+  const blockByIndex = new Map<number, HTMLElement>();
+  for (const el of blocks) {
+    const rawIdx = el.getAttribute("data-paragraph-index");
+    const idx = rawIdx !== null ? Number(rawIdx) : NaN;
+    if (Number.isInteger(idx) && idx >= 0 && idx < plainParagraphs.length) {
+      blockByIndex.set(idx, el);
+    }
+  }
+
+  const getValidBlockIndex = (el: HTMLElement): number | null => {
+    const rawIdx = el.getAttribute("data-paragraph-index");
+    const idx = rawIdx !== null ? Number(rawIdx) : NaN;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= plainParagraphs.length) {
+      return null;
+    }
+    return idx;
+  };
+
+  const resolveEndpoint = (node: Node, offset: number, isEnd: boolean): BlockEndpoint | null => {
+    const baseEl = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+    const blockEl = baseEl?.closest?.("[data-paragraph-index]") as HTMLElement | null;
+    if (blockEl && articleBodyEl.contains(blockEl)) {
+      const idx = getValidBlockIndex(blockEl);
+      if (idx === null) return null;
+      const charOffset = resolveParagraphOffset(blockEl, node, offset);
+      if (charOffset === null) return null;
+      return { el: blockEl, idx, charOffset };
+    }
+
+    if (node.nodeType === Node.ELEMENT_NODE && articleBodyEl.contains(node)) {
+      const childCount = node.childNodes.length;
+      const clamped = Math.max(0, Math.min(offset, childCount));
+      const boundaryChild = clamped < childCount ? node.childNodes[clamped] : null;
+
+      if (!isEnd) {
+        for (const el of blocks) {
+          if (isTextBeforeBoundary(el, node, boundaryChild)) continue;
+          const idx = getValidBlockIndex(el);
+          if (idx !== null) {
+            return { el, idx, charOffset: 0 };
+          }
+        }
+        return null;
+      }
+
+      let lastCandidate: HTMLElement | null = null;
+      for (const el of blocks) {
+        if (!isTextBeforeBoundary(el, node, boundaryChild)) break;
+        lastCandidate = el;
+      }
+      if (!lastCandidate) return null;
+      const idx = getValidBlockIndex(lastCandidate);
+      if (idx === null) return null;
+      return { el: lastCandidate, idx, charOffset: (plainParagraphs[idx] ?? "").length };
+    }
+
+    return null;
+  };
+
+  const rawA = resolveEndpoint(range.startContainer, range.startOffset, false);
+  const rawB = resolveEndpoint(range.endContainer, range.endOffset, true);
+  if (!rawA || !rawB) {
+    return null;
+  }
+
+  let start = rawA;
+  let end = rawB;
+  if (end.idx < start.idx || (end.idx === start.idx && end.charOffset < start.charOffset)) {
+    start = rawB;
+    end = rawA;
+  }
+
+  let targetIdx = start.idx;
+  let rawStart = start.charOffset;
+  let rawEnd = end.charOffset;
+  let clampedMultiParagraph = false;
+
+  if (start.idx !== end.idx) {
+    const startText = plainParagraphs[start.idx] ?? "";
+    if (end.idx === start.idx + 1 && end.charOffset === 0) {
+      targetIdx = start.idx;
+      rawStart = start.charOffset;
+      rawEnd = startText.length;
+    } else if (
+      end.idx === start.idx + 1 &&
+      start.charOffset >= startText.length &&
+      end.charOffset > 0
+    ) {
+      targetIdx = end.idx;
+      rawStart = 0;
+      rawEnd = end.charOffset;
+    } else {
+      let chosen: { idx: number; s: number; e: number } | null = null;
+      for (let p = start.idx; p <= end.idx; p += 1) {
+        const pText = plainParagraphs[p] ?? "";
+        const s = Math.max(0, Math.min(p === start.idx ? start.charOffset : 0, pText.length));
+        const e = Math.max(s, Math.min(p === end.idx ? end.charOffset : pText.length, pText.length));
+        if (!trimSegmentBounds(pText, s, e)) continue;
+        if (!chosen) {
+          chosen = { idx: p, s, e };
+        } else {
+          clampedMultiParagraph = true;
+          break;
+        }
+      }
+      if (!chosen) return null;
+      targetIdx = chosen.idx;
+      rawStart = chosen.s;
+      rawEnd = chosen.e;
+    }
+  }
+
+  const paraText = plainParagraphs[targetIdx] ?? "";
+  const clampedStart = Math.max(0, Math.min(rawStart, paraText.length));
+  const clampedEnd = Math.max(clampedStart, Math.min(rawEnd, paraText.length));
+  const trimmed = trimSegmentBounds(paraText, clampedStart, clampedEnd);
+  if (!trimmed) {
+    return null;
+  }
+
+  const targetBlockEl = blockByIndex.get(targetIdx) ?? null;
+  return {
+    paragraphIndex: targetIdx,
+    startOffset: trimmed.start,
+    endOffset: trimmed.end,
+    quoteText: trimmed.text,
+    anchorRect: toPlainAnchorRect(range.getBoundingClientRect?.(), targetBlockEl),
+    clampedMultiParagraph,
+  };
 }
 
 function isTextBeforeBoundary(

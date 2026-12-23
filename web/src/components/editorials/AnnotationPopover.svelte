@@ -12,14 +12,15 @@
     open: boolean;
     anchorRect: AnchorRect | null;
     quoteText: string;
-    mode: "word" | "sentence" | "range";
+    mode: "word" | "sentence" | "paragraph" | "range";
     canToggleWordSentence: boolean;
     initialNoteType: NoteType;
     initialThemeId: string | null;
     themes: BcsThemeMeta[];
     saving?: boolean;
     error: string | null;
-    onSwitchScope: (scope: "word" | "sentence") => void;
+    infoNotice?: string | null;
+    onSwitchScope: (scope: "word" | "sentence" | "paragraph") => void;
     onSave: (payload: {
       note_type: NoteType;
       theme_id: string | null;
@@ -39,6 +40,7 @@
     themes,
     saving = false,
     error,
+    infoNotice = null,
     onSwitchScope,
     onSave,
     onClose,
@@ -56,15 +58,25 @@
 
   let wasOpen = false;
 
+  function isCoarsePointer(): boolean {
+    return (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(pointer: coarse)").matches
+    );
+  }
+
   $effect(() => {
     if (open && !wasOpen) {
       noteType = initialNoteType;
       themeId = initialThemeId ?? "";
       noteBody = "";
       userPickedType = false;
-      void tick().then(() => {
-        textareaEl?.focus();
-      });
+      if (!isCoarsePointer()) {
+        void tick().then(() => {
+          textareaEl?.focus();
+        });
+      }
     } else if (open && !userPickedType) {
       noteType = initialNoteType;
     }
@@ -147,6 +159,7 @@
 <svelte:window onkeydown={handleWindowKeydown} onresize={updatePosition} />
 
 {#if open}
+  <div class="popover-backdrop" aria-hidden="true" onclick={onClose}></div>
   <div
     bind:this={popoverEl}
     class="annotation-popover"
@@ -157,7 +170,13 @@
     <div class="popover-head">
       <div class="head-left">
         <span class="mode-badge">
-          {mode === "word" ? "Word" : mode === "sentence" ? "Sentence" : "Selection"}
+          {mode === "word"
+            ? "Word"
+            : mode === "sentence"
+              ? "Sentence"
+              : mode === "paragraph"
+                ? "Paragraph"
+                : "Selection"}
         </span>
         {#if canToggleWordSentence}
           <div class="scope-switch" role="group" aria-label="Selection granularity">
@@ -179,6 +198,15 @@
             >
               Sentence
             </button>
+            <button
+              type="button"
+              class="scope-btn"
+              class:active={mode === "paragraph"}
+              aria-pressed={mode === "paragraph"}
+              onclick={() => onSwitchScope("paragraph")}
+            >
+              Paragraph
+            </button>
           </div>
         {/if}
       </div>
@@ -196,6 +224,10 @@
     <blockquote class="quote-preview {selectedMeta.cssClass}">
       {quoteText}
     </blockquote>
+
+    {#if infoNotice}
+      <p class="info-notice">{infoNotice}</p>
+    {/if}
 
     <form class="popover-form" onsubmit={handleSubmit}>
       <div class="field-label">Highlight type</div>
@@ -265,6 +297,10 @@
 {/if}
 
 <style>
+  .popover-backdrop {
+    display: none;
+  }
+
   .annotation-popover {
     position: fixed;
     z-index: 60;
@@ -499,9 +535,80 @@
     color: #ffffff;
   }
 
+  .info-notice {
+    margin: 0;
+    font-size: 0.76rem;
+    color: var(--muted);
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    padding: 5px 8px;
+    border-radius: 6px;
+  }
+
   .btn-primary:disabled,
   .btn-secondary:disabled {
     opacity: 0.6;
     cursor: not-allowed;
+  }
+
+  @media (pointer: coarse) {
+    .shortcut-hint {
+      display: none;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .popover-backdrop {
+      display: block;
+      position: fixed;
+      inset: 0;
+      z-index: 59;
+      background: rgba(15, 20, 18, 0.36);
+    }
+
+    .annotation-popover {
+      left: 8px !important;
+      right: 8px;
+      bottom: max(8px, env(safe-area-inset-bottom));
+      top: auto !important;
+      width: auto;
+      max-height: min(78dvh, 520px);
+      overflow-y: auto;
+      border-radius: 14px;
+      padding: 14px;
+    }
+
+    .scope-btn {
+      min-height: 36px;
+      padding: 6px 10px;
+      font-size: 0.8rem;
+    }
+
+    .close-btn {
+      width: 36px;
+      height: 36px;
+      font-size: 1.15rem;
+    }
+
+    .type-pill {
+      min-height: 36px;
+      padding: 6px 11px;
+      font-size: 0.8rem;
+    }
+
+    .btn-secondary,
+    .btn-primary {
+      min-height: 40px;
+      padding: 8px 14px;
+      font-size: 0.86rem;
+    }
+
+    .shortcut-hint {
+      display: none;
+    }
+
+    .popover-actions {
+      justify-content: flex-end;
+    }
   }
 </style>

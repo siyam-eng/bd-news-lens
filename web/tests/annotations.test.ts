@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  findParagraphBounds,
   findSentenceBounds,
   findWordBounds,
   reanchorAnnotationsLocally,
   resolveParagraphOffset,
+  resolveSelectionInArticle,
 } from "../src/lib/editorialText";
 import type { EditorialAnnotation, NoteType } from "../src/lib/editorialTypes";
 
@@ -259,5 +261,108 @@ describe("reanchorAnnotationsLocally", () => {
 
     const annEmptyTarget = makeAnn("a2", 0, 0, 5, "missing");
     expect(reanchorAnnotationsLocally([annEmptyTarget], ["# "])).toEqual([]);
+  });
+});
+
+describe("findParagraphBounds & resolveSelectionInArticle", () => {
+  it("finds trimmed paragraph bounds and returns null for blank input", () => {
+    expect(findParagraphBounds("  Full policy paragraph.  ")).toEqual({
+      start: 2,
+      end: 24,
+      text: "Full policy paragraph.",
+    });
+    expect(findParagraphBounds("   \n\t  ")).toBeNull();
+    expect(findParagraphBounds("")).toBeNull();
+  });
+
+  it("resolves intra-paragraph, full-paragraph next-block/container boundaries, and multi-paragraph clamp", () => {
+    const body = document.createElement("div");
+    const p0 = document.createElement("p");
+    p0.setAttribute("data-paragraph-index", "0");
+    const t0 = document.createTextNode("First paragraph sentence one.");
+    p0.appendChild(t0);
+
+    const p1 = document.createElement("p");
+    p1.setAttribute("data-paragraph-index", "1");
+    const t1 = document.createTextNode("Second paragraph sentence two.");
+    p1.appendChild(t1);
+
+    body.append(p0, p1);
+    document.body.appendChild(body);
+    const plainParagraphs = [t0.nodeValue!, t1.nodeValue!];
+
+    try {
+      const setRange = (
+        startNode: Node,
+        startOffset: number,
+        endNode: Node,
+        endOffset: number
+      ) => {
+        const range = document.createRange();
+        range.setStart(startNode, startOffset);
+        range.setEnd(endNode, endOffset);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        return sel;
+      };
+
+      // 1. Normal intra-paragraph selection
+      const intra = resolveSelectionInArticle(body, setRange(t0, 6, t0, 15), plainParagraphs);
+      expect(intra).toMatchObject({
+        paragraphIndex: 0,
+        startOffset: 6,
+        endOffset: 15,
+        quoteText: "paragraph",
+        clampedMultiParagraph: false,
+      });
+
+      // 2. Full-paragraph selection ending at offset 0 of next <p>
+      const fullNext = resolveSelectionInArticle(body, setRange(t0, 0, t1, 0), plainParagraphs);
+      expect(fullNext).toMatchObject({
+        paragraphIndex: 0,
+        startOffset: 0,
+        endOffset: plainParagraphs[0].length,
+        quoteText: plainParagraphs[0],
+        clampedMultiParagraph: false,
+      });
+
+      // 3. Full-paragraph selection ending on container boundary (.article-body, child index 1)
+      const containerEnd = resolveSelectionInArticle(body, setRange(t0, 0, body, 1), plainParagraphs);
+      expect(containerEnd).toMatchObject({
+        paragraphIndex: 0,
+        startOffset: 0,
+        endOffset: plainParagraphs[0].length,
+        quoteText: plainParagraphs[0],
+        clampedMultiParagraph: false,
+      });
+
+      // 4. Selection starting at trailing edge of p0 and ending inside p1
+      const edgeStart = resolveSelectionInArticle(
+        body,
+        setRange(t0, plainParagraphs[0].length, t1, 6),
+        plainParagraphs
+      );
+      expect(edgeStart).toMatchObject({
+        paragraphIndex: 1,
+        startOffset: 0,
+        endOffset: 6,
+        quoteText: "Second",
+        clampedMultiParagraph: false,
+      });
+
+      // 5. True multi-paragraph selection clamps to first paragraph with flag
+      const multi = resolveSelectionInArticle(body, setRange(t0, 6, t1, 16), plainParagraphs);
+      expect(multi).toMatchObject({
+        paragraphIndex: 0,
+        startOffset: 6,
+        endOffset: plainParagraphs[0].length,
+        quoteText: "paragraph sentence one.",
+        clampedMultiParagraph: true,
+      });
+    } finally {
+      window.getSelection()?.removeAllRanges();
+      body.remove();
+    }
   });
 });

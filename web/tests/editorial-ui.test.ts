@@ -1229,4 +1229,216 @@ describe("BCS Editorial Reader & Essay Notebook integration", () => {
       }
     }
   });
+
+  it("supports Ctrl/Meta/Shift+click sentence mode, keeps double-click free for dictionary extensions, and toggles Paragraph scope", async () => {
+    stubShellFetch({ localMode: true });
+    const ed = makeArticle({
+      id: "ed_shortcuts",
+      title: "Shortcut Behavior Essay",
+      paragraphs: [
+        "First analytical sentence here. Second analytical sentence follows.",
+        "Closing paragraph examining fiscal policy space.",
+      ],
+      annotations: [],
+      annotation_count: 0,
+    });
+    const transport = createInMemoryEditorialTransport({
+      meta: makeMeta(),
+      articles: [ed],
+    });
+    setEditorialTransport(transport);
+
+    render(EditorialReader, {
+      props: {
+        articleId: "ed_shortcuts",
+        onBack: () => {},
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Shortcut Behavior Essay")).toBeTruthy();
+    });
+
+    const para0 = document.querySelector('p[data-paragraph-index="0"]') as HTMLElement;
+
+    // 1. Ctrl+click opens Sentence mode immediately
+    await fireEvent.click(para0, { ctrlKey: true });
+    const ctrlPopover = await screen.findByLabelText("Create editorial annotation");
+    expect(within(ctrlPopover).getByRole("button", { name: "Sentence" }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(ctrlPopover).getByText("First analytical sentence here.")).toBeTruthy();
+
+    // Switch to Paragraph scope and save full paragraph
+    await fireEvent.click(within(ctrlPopover).getByRole("button", { name: "Paragraph" }));
+    expect(
+      within(ctrlPopover).getByText(
+        "First analytical sentence here. Second analytical sentence follows."
+      )
+    ).toBeTruthy();
+    await fireEvent.click(within(ctrlPopover).getByRole("button", { name: "Save Highlight" }));
+    await waitFor(() => {
+      expect(transport.getCalls("createAnnotation")).toHaveLength(1);
+    });
+
+    // 2. Meta+click and Shift+click also open Sentence mode
+    await fireEvent.click(para0, { metaKey: true });
+    let sentencePopover = await screen.findByLabelText("Create editorial annotation");
+    expect(
+      within(sentencePopover).getByRole("button", { name: "Sentence" }).getAttribute("aria-pressed")
+    ).toBe("true");
+    await fireEvent.click(within(sentencePopover).getByRole("button", { name: "Cancel" }));
+
+    await fireEvent.click(para0, { shiftKey: true });
+    sentencePopover = await screen.findByLabelText("Create editorial annotation");
+    expect(
+      within(sentencePopover).getByRole("button", { name: "Sentence" }).getAttribute("aria-pressed")
+    ).toBe("true");
+    await fireEvent.click(within(sentencePopover).getByRole("button", { name: "Cancel" }));
+
+    // 3. Double-click leaves popover closed even after single-click disambiguation window
+    await fireEvent.mouseDown(para0, { detail: 2 });
+    await fireEvent.click(para0, { detail: 2 });
+    await fireEvent.dblClick(para0);
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    expect(screen.queryByLabelText("Create editorial annotation")).toBeNull();
+
+    // 4. Desktop full-paragraph drag selection where endContainer lands on next <p> offset 0
+    const para1 = document.querySelector('p[data-paragraph-index="1"]') as HTMLElement;
+    const range = document.createRange();
+    range.setStart(para0.firstChild!, 0);
+    range.setEnd(para1.firstChild!, 0);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+
+    await fireEvent.mouseUp(para0);
+    const rangePopover = await screen.findByLabelText("Create editorial annotation");
+    expect(within(rangePopover).getByText("Selection")).toBeTruthy();
+    expect(
+      within(rangePopover).getByText(
+        "First analytical sentence here. Second analytical sentence follows."
+      )
+    ).toBeTruthy();
+  });
+
+  it("shows mobile selection action bar on touch selectionchange and opens mobile notes drawer from FAB and mark tap", async () => {
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 390,
+    });
+
+    try {
+      stubShellFetch({ localMode: true });
+      const ed = makeArticle({
+        id: "ed_mobile",
+        title: "Mobile Reader Essay",
+        paragraphs: [
+          "Sustained export diversification requires logistics reform and tariff rationalization.",
+          "Domestic revenue mobilization remains essential for climate resilience.",
+        ],
+        annotation_count: 1,
+        annotations: [
+          {
+            id: "ann_mob_1",
+            article_id: "ed_mobile",
+            paragraph_index: 1,
+            start_offset: 0,
+            end_offset: 29,
+            quote_text: "Domestic revenue mobilization",
+            note_type: "policy_concept",
+            theme_id: null,
+            note_body: "Tax-to-GDP bottleneck.",
+            created_at: "2026-12-01T00:00:00Z",
+            updated_at: "2026-12-01T00:00:00Z",
+          },
+        ],
+      });
+      const transport = createInMemoryEditorialTransport({
+        meta: makeMeta(),
+        articles: [ed],
+      });
+      setEditorialTransport(transport);
+
+      render(EditorialReader, {
+        props: {
+          articleId: "ed_mobile",
+          onBack: () => {},
+        },
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText("Mobile Reader Essay")).toBeTruthy();
+      });
+
+      const para0 = document.querySelector('p[data-paragraph-index="0"]') as HTMLElement;
+      const para1 = document.querySelector('p[data-paragraph-index="1"]') as HTMLElement;
+      const articleBody = document.querySelector(".article-body") as HTMLElement;
+
+      // Simulate touch interaction + full-paragraph selectionchange
+      const pointerDownEvt = new Event("pointerdown", { bubbles: true });
+      Object.defineProperty(pointerDownEvt, "pointerType", { value: "touch" });
+      articleBody.dispatchEvent(pointerDownEvt);
+
+      const range1 = document.createRange();
+      range1.setStart(para0.firstChild!, 0);
+      range1.setEnd(para1.firstChild!, 0);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range1);
+      document.dispatchEvent(new Event("selectionchange"));
+
+      // Selection Action Bar appears -> Add Note opens composer with full paragraph
+      const actionBar = await screen.findByRole("region", { name: "Selection actions" });
+      expect(within(actionBar).getByText(/Sustained export diversification/i)).toBeTruthy();
+      await fireEvent.click(within(actionBar).getByRole("button", { name: "Add Note" }));
+
+      const popover = await screen.findByLabelText("Create editorial annotation");
+      expect(
+        within(popover).getByText(
+          "Sustained export diversification requires logistics reform and tariff rationalization."
+        )
+      ).toBeTruthy();
+      await fireEvent.click(within(popover).getByRole("button", { name: "Cancel" }));
+
+      // Second touch selection -> 1-tap Highlight saves immediately without opening composer
+      const p0TextNode = document.createTreeWalker(para0, NodeFilter.SHOW_TEXT).nextNode() as Text;
+      const range2 = document.createRange();
+      range2.setStart(p0TextNode, 0);
+      range2.setEnd(p0TextNode, 29);
+      sel?.removeAllRanges();
+      sel?.addRange(range2);
+      document.dispatchEvent(new Event("selectionchange"));
+
+      const actionBar2 = await screen.findByRole("region", { name: "Selection actions" });
+      await fireEvent.click(within(actionBar2).getByRole("button", { name: "Highlight" }));
+      expect(screen.queryByLabelText("Create editorial annotation")).toBeNull();
+      await waitFor(() => {
+        expect(transport.getCalls("createAnnotation")).toHaveLength(1);
+      });
+
+      // Mobile Notes FAB opens and closes the drawer
+      const sidebarColumn = document.querySelector(".sidebar-column") as HTMLElement;
+      expect(sidebarColumn.classList.contains("mobile-sheet-open")).toBe(false);
+      await fireEvent.click(screen.getByRole("button", { name: "Open notes and highlights" }));
+      expect(sidebarColumn.classList.contains("mobile-sheet-open")).toBe(true);
+      await fireEvent.click(screen.getByRole("button", { name: "Close notes drawer" }));
+      expect(sidebarColumn.classList.contains("mobile-sheet-open")).toBe(false);
+
+      // Tapping an existing <mark> at narrow viewport opens Notes drawer with active annotation
+      const mark = document.querySelector('mark[data-annotation-id="ann_mob_1"]') as HTMLElement;
+      await fireEvent.click(mark);
+      expect(sidebarColumn.classList.contains("mobile-sheet-open")).toBe(true);
+      await waitFor(() => {
+        const activeCard = sidebarColumn.querySelector(".note-card.active");
+        expect(activeCard?.textContent).toContain("Tax-to-GDP bottleneck.");
+      });
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        writable: true,
+        value: prevInnerWidth,
+      });
+    }
+  });
 });
